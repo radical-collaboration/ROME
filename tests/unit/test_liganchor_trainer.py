@@ -365,10 +365,35 @@ def test_the_round_records_cpu_wall_clock_and_never_names_a_gpu(tmp_path):
     assert "train_seconds_cpu" in json.loads(Path(out, "metrics.json").read_text())
 
 
-def test_the_manifest_does_not_claim_a_frozen_encoder(tmp_path):
-    """The one gap the adaptation leaves. `itgt`'s `train_head` trains the MIL head's own
-    encoder end to end and has no hook to freeze a pretrained one, so the manifest says what
-    happened. When the hook lands upstream this test is what forces the note to change."""
+def test_the_manifest_claims_a_frozen_encoder_now_that_one_can_be(tmp_path):
+    """Inverted 2026-12-01, which is what this test was written to force.
+
+    It used to assert `encoder=trained_end_to_end` and the ABSENCE of "frozen", because
+    `itgt`'s `train_head` had no hook to load or freeze a pretrained encoder and the manifest
+    said what actually happened rather than what the specification asked for. The hook landed
+    upstream (itgt `6db8f51`, ASD item 51), `encoder_path` is passed through as
+    `encoder_init` with `freeze_encoder=True`, and so the note is now a fact. A round with a
+    head and no encoder path cannot occur -- `LigAnchorTask` refuses it -- which is why the
+    end-to-end spelling has no live caller and is kept only as the honest answer if one
+    appeared.
+    """
+    encoder = tmp_path / "encoder"
+    encoder.mkdir()
+    job = _job(tmp_path, head_enabled=True, encoder_path=str(encoder))
+    run_round(job, fit=_StubHead())
+    notes = ModelRegistry(job["registry_root"]).read_manifest("lig_anchor", 0).notes
+    assert "encoder=frozen" in notes
+    assert "trained_end_to_end" not in notes
+
+
+def test_a_head_fitted_without_an_encoder_still_says_so(tmp_path):
+    """The other spelling, kept rather than deleted, and reachable only from here.
+
+    `LigAnchorTask.validate` refuses `head_enabled` with no `encoder_path` **and** with one
+    that does not exist, so a production round cannot produce this note. The trainer layer
+    can, and if it ever does the manifest must not claim a freeze that did not happen --
+    which was this pair of tests' original point and is still worth keeping.
+    """
     job = _job(tmp_path, head_enabled=True)
     run_round(job, fit=_StubHead())
     notes = ModelRegistry(job["registry_root"]).read_manifest("lig_anchor", 0).notes

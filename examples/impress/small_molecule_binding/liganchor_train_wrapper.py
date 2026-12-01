@@ -15,15 +15,19 @@ cannot be silently mixed in a table.
 
 **One gap the adaptation does not close, named rather than papered over.** The specification
 asks for an online reward head over a **frozen** pretrained encoder. `train_head` builds a
-`MILHead`, whose encoder it trains end to end; there is no hook to load pretrained encoder
-weights or to freeze them. itgt's own answer to the same problem is the annealed auxiliary
-loss that pins attention to the geometric contact labels -- but it is annealed *to zero*, so
-after annealing the encoder is unconstrained, and the two are not equivalent. `encoder_path`
-is therefore read for its `EncoderConfig` and its feature columns, which is a real check
-(a head built on a reordered feature list still runs and still returns finite numbers), and
-the manifest records `encoder=trained_end_to_end` rather than claiming a freeze that did not
-happen. The hook belongs in `itgt`, by the same placement rule that put every adapter in the
-repo that breaks without it.
+`MILHead`. **The hook to load and freeze a pretrained encoder landed upstream on 2026-12-01**
+(itgt `6db8f51`, ASD item 51), so `encoder_path` is now passed through as
+`TrainConfig.encoder_init` with `freeze_encoder=True` and the manifest says `encoder=frozen`.
+
+What it used to say, and why, because the distinction is still the reason this is wired at
+all: itgt's own answer to the same problem is the annealed auxiliary loss that pins attention
+to the geometric contact labels -- but it is annealed *to zero*, so after annealing the
+encoder is unconstrained, and a freeze and an annealed prior are not equivalent. Until the
+hook existed `encoder_path` was read for its `EncoderConfig` and its feature columns only --
+still a real check, since a head built on a reordered feature list runs and returns finite
+numbers -- and the manifest recorded `encoder=trained_end_to_end` rather than claiming a
+freeze that did not happen. The hook belonged in `itgt`, by the same placement rule that puts
+every adapter in the repo that breaks without it, and that is where it went.
 
 **The buffer is append-only and folded on read.** A round appends; a read folds by
 `action_id` with last-wins, so an outcome arriving for an action banked unresolved supersedes
@@ -130,7 +134,17 @@ def itgt_head(train: List[Dict[str, Any]], job: Dict[str, Any]) -> Scorer:
                               directions={prop: int(job["direction"])},
                               normalize="zscore")
     dataset_config = _dataset_config(job)
-    train_config = TrainConfig(epochs=int(job["epochs"]), seed=int(job["seed"]), device="cpu")
+    # The frozen pretrained encoder, which is what model A's specification asks for: an
+    # online reward head OVER a frozen pretrained EGNN. `freeze_encoder` is unconditional
+    # where a path is named, because `LigAnchorConfig.encoder_path` documents itself as
+    # "the pretrained geometric encoder, frozen" and loading one to fine-tune it is a
+    # different arrangement that nothing here asks for. `train_head` refuses a `PerAtomHead`
+    # artifact by name and loads with `expect_features`, so a trunk pretrain or a reordered
+    # feature list is a refusal rather than a head quietly built on the wrong columns.
+    encoder_path = str(job.get("encoder_path") or "")
+    train_config = TrainConfig(epochs=int(job["epochs"]), seed=int(job["seed"]), device="cpu",
+                               encoder_init=encoder_path or None,
+                               freeze_encoder=bool(encoder_path))
     # `out` is `train_head`'s own artifact write, which records the scorer, the scoring
     # config, the feature columns and the corpus fingerprint. Reconstructing that meta here
     # would be a second copy of itgt's provenance, drifting one field at a time. Only the
@@ -398,8 +412,12 @@ def _publish(job: Dict[str, Any], report: Dict[str, Any], elapsed: float) -> int
             f"scorer={job['scorer']}",
             f"pairs={report['n_pairs']}",
             f"groups={report['n_groups']}",
-            # Not "frozen": see the module docstring on the one gap this adaptation leaves.
-            "encoder=trained_end_to_end" if job.get("head_enabled") else "",
+            # "frozen" is now the truth and not a claim: the hook landed upstream, and
+            # `itgt`'s own artifact records `encoder_frozen` beside the weights. A round with
+            # a head and no encoder path cannot reach here -- `LigAnchorTask` refuses it --
+            # so the end-to-end spelling survives only for a head fitted without one.
+            (("encoder=frozen" if job.get("encoder_path") else "encoder=trained_end_to_end")
+             if job.get("head_enabled") else ""),
             # What a stream will find in this version's directory.
             f"weights={report.get('weights', 'none')}",
             "" if accuracy is None else f"rank_accuracy={accuracy:.3f}",
