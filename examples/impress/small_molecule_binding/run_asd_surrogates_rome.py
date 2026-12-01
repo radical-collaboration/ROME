@@ -453,6 +453,27 @@ def _trainers(settings: Settings) -> Dict[str, Any]:
                 property_name=ABFE_PROPERTY,
                 # Round 1 banks and does not steer (source spec 7.3); the head switches on
                 # as a separate arm, which is a mechanism and not a convention.
+                #
+                # HARD-CODED, and what it would take to flip it is written here so that
+                # flipping it is a decision somebody takes rather than an edit somebody
+                # makes (J18). The blocker is DATA, not wiring: audit finding 4 is that the
+                # action side has zero variance, so the pairs a ranking head needs cannot
+                # be formed at all. Three preconditions, all three required:
+                #
+                #   1. a frozen encoder is loadable -- MET 2026-12-01 (itgt `6db8f51` gave
+                #      `train_head` the hook, ROME `984946c` passes `encoder_path` through
+                #      as `encoder_init` with `freeze_encoder=True`, ASD item 51 closed);
+                #   2. >= 2 anchor sets per scaffold group, with >= 8 resolved pairs --
+                #      `LigAnchorConfig.min_pairs` is that 8, and a round below it reports
+                #      insufficient evidence rather than fitting;
+                #   3. a round-1 head-disabled baseline published, to compare against.
+                #
+                # Flipping it without 2 fits a head on pairs that do not exist; without 3
+                # there is nothing to say the head helped. And note what flipping it does
+                # NOT buy: `anchor_build` refuses to serve A permanently, because A's score
+                # is comparable within a group only and carries no sigma, which
+                # `acquisition.rank` refuses a candidate for lacking. An enabled head is
+                # steering inside a round, not a served model.
                 head_enabled=False,
             ),
             gpus=gpus[streams.MODEL_A],
