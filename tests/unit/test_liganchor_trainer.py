@@ -571,3 +571,121 @@ def test_a_proxy_fit_head_is_refused_at_load(tmp_path):
     sys.path.insert(0, str(ITGT))
     with pytest.raises(ValueError, match="proxy labels"):
         load_state(str(version_dir.parent))
+
+
+# -- what the promotion gate reads (backlog 118) ------------------------------
+
+
+def _lopsided(pairs_per_group: int = 4, singletons: int = 4) -> list[dict]:
+    """Two groups that can be folded and some that cannot.
+
+    A group of one is held out of nothing -- `evaluate`'s own rule -- so it trains and never
+    tests. This is J2's shape in miniature: the corpus count and the folded count differ, and
+    only one of them is evidence about generalisation.
+    """
+    rows, n = [], 0
+    for g in range(2):
+        for _ in range(pairs_per_group):
+            atoms = [ATOMS[n % 8], ATOMS[(n + 1) % 8], ATOMS[(n + 3) % 8]]
+            hits = len(set(atoms) & GOOD)
+            rows.append(_record(n, atoms, -7.0 - 0.8 * hits + 0.01 * n, group=f"sc{g}"))
+            n += 1
+    for s in range(singletons):
+        atoms = [ATOMS[n % 8], ATOMS[(n + 1) % 8], ATOMS[(n + 3) % 8]]
+        hits = len(set(atoms) & GOOD)
+        rows.append(_record(n, atoms, -7.0 - 0.8 * hits + 0.01 * n, group=f"only{s}"))
+        n += 1
+    return rows
+
+
+def test_the_manifest_says_what_property_it_fitted(tmp_path):
+    """`trained_on` is a gate field and was unset until backlog 118.
+
+    The gate refuses a version that cannot say what it fitted, and it refuses a version
+    trained on a substitute target under the real property's name. Neither rule can run on a
+    manifest that names no target at all.
+    """
+    job = _job(tmp_path, head_enabled=True)
+    run_round(job, fit=_StubHead())
+    manifest = ModelRegistry(job["registry_root"]).read_manifest("lig_anchor", 0)
+    assert manifest.trained_on == job["property_name"] == "dg_corrected"
+
+
+def test_the_published_group_count_is_the_folded_one_and_not_the_corpus(tmp_path):
+    """The number that was lying around was the wrong one, which is the point of 118.
+
+    `report["n_groups"]` counts every group in the resolved corpus; the gate's
+    `min_holdout_groups` is about the groups a fold actually held out. J2 measured why they
+    must not be confused: an honest clustering of the ALR data gives 2,508 groups of which
+    2,487 are singletons, so the corpus count clears a bar of four for free while the holdout
+    spans 21.
+    """
+    job = _job(tmp_path, _lopsided(), head_enabled=True)
+    out = run_round(job, fit=_StubHead())
+    report = json.loads(Path(out, "metrics.json").read_text())
+
+    assert report["n_groups"] == 6, "two foldable groups and four singletons"
+    assert report["n_holdout_groups"] == 2, "only the two with a within-group pair"
+
+    manifest = ModelRegistry(job["registry_root"]).read_manifest("lig_anchor", 0)
+    assert manifest.n_holdout_groups == 2
+    assert manifest.n_holdout_groups != report["n_groups"], (
+        "publishing the corpus-wide count is the defect, not the fix"
+    )
+
+
+def test_a_round_below_the_floor_still_reports_a_group_count(tmp_path):
+    """Zero folds is a measurement; a missing key is not.
+
+    The gate distinguishes them: `n_holdout_groups is None` is `holdout_groups_unknown`
+    ("nobody counted"), while `0` is counted and too few. An early return that omitted the
+    key would turn the second into the first.
+    """
+    job = _job(tmp_path, _corpus(6), head_enabled=True)
+    out = run_round(job, fit=_StubHead())
+    report = json.loads(Path(out, "metrics.json").read_text())
+    assert report["n_holdout_groups"] == 0
+    manifest = ModelRegistry(job["registry_root"]).read_manifest("lig_anchor", 0)
+    assert manifest.n_holdout_groups == 0 and manifest.n_holdout_groups is not None
+
+
+def test_the_notes_keep_the_corpus_count_beside_the_folded_one(tmp_path):
+    """Both numbers stay readable; only one of them is what the gate reads."""
+    job = _job(tmp_path, _lopsided(), head_enabled=True)
+    run_round(job, fit=_StubHead())
+    notes = ModelRegistry(job["registry_root"]).read_manifest("lig_anchor", 0).notes
+    assert "groups=6" in notes
+    assert "holdout_groups=2" in notes
+
+
+def test_the_gates_refusal_moves_from_the_symptom_to_the_cause(tmp_path):
+    """118's whole return: the same refusal, for the reason that is actually true.
+
+    Before this episode a Model A manifest was refused at `holdout_groups_unknown`, which is
+    a true statement about a field nobody had set and says nothing about Model A. Now it
+    reaches `featuriser_unnamed`, which is the real obstacle and is **backlog 119's
+    decision**: `asteer.features` declares no featuriser for `lig_anchor` because Model A
+    regresses on an action and not on an embedding, while `asteer.promotion` refuses
+    `featuriser is None` unconditionally. Both are deliberate; they disagree here.
+
+    J5 ordered the gate's rules so that a refusal names the cause rather than the symptom.
+    An episode that moves a refusal down that ladder is doing the gate's own work, and this
+    test is the record that it moved.
+    """
+    from dataclasses import replace
+
+    from asteer.promotion import decide
+
+    job = _job(tmp_path, _corpus(16, groups=4), head_enabled=True)
+    run_round(job, fit=_StubHead())
+    manifest = ModelRegistry(job["registry_root"]).read_manifest("lig_anchor", 0)
+
+    # The holdout clears both floors, so nothing earlier in the gate can fire.
+    assert manifest.holdout_n >= 8 and manifest.n_holdout_groups == 4
+    assert manifest.logo_r2 is not None
+
+    assert decide(manifest).rule == "featuriser_unnamed"
+
+    # And the refusal this episode replaced, reconstructed by unsetting the one field.
+    before = replace(manifest, n_holdout_groups=None)
+    assert decide(before).rule == "holdout_groups_unknown"

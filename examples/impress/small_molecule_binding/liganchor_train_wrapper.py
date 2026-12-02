@@ -273,6 +273,13 @@ def evaluate(pairs: List[Dict[str, Any]], job: Dict[str, Any],
     report: Dict[str, Any] = {
         "nll": None, "calibration": None, "logo_r2": None, "holdout_n": 0,
         "rank_accuracy": None, "n_pairs": len(pairs), "n_groups": 0,
+        # Two counts, deliberately, and the gate reads the second.  A group of one is held
+        # out of nothing (see this function's docstring), so it trains and never tests:
+        # J2's clustering of the ALR data gives 2,508 groups of which 2,487 are singletons,
+        # and 2,508 clears `min_holdout_groups` for free while the holdout spans 21.
+        # Initialised here so that an early return still reports it rather than omitting it,
+        # which the gate would read as "nobody counted" instead of "no fold happened".
+        "n_holdout_groups": 0,
         "validated": False, "reason": "",
     }
     resolved = [p for p in pairs if p.get("outcome_value") is not None]
@@ -289,6 +296,8 @@ def evaluate(pairs: List[Dict[str, Any]], job: Dict[str, Any],
         by_group.setdefault(str(pair.get("group") or ""), []).append(pair)
     report["n_groups"] = len(by_group)
     foldable = [g for g, rows in by_group.items() if len(rows) >= 2]
+    # The groups that are actually held out, each exactly once in the loop below.
+    report["n_holdout_groups"] = len(foldable)
     if len(foldable) < 1 or len(by_group) < 2:
         report["reason"] = (
             f"{len(by_group)} group(s), {len(foldable)} of them with a within-group pair: "
@@ -364,6 +373,10 @@ def run_round(job: Dict[str, Any], *, fit: Optional[Fitter] = None) -> str:
         report = {
             "nll": None, "calibration": None, "logo_r2": None, "holdout_n": 0,
             "rank_accuracy": None, "n_pairs": len(pairs), "n_groups": 0, "validated": False,
+            # A banking round folds nothing, so zero is the measurement.  Reported rather
+            # than omitted: the gate reads a missing count as "nobody counted" and a zero as
+            # "counted, and too few", and only the second is true here.
+            "n_holdout_groups": 0,
             # Round 1 (source spec 7.3). No held-out metrics means the promotion gate reads
             # INSUFFICIENT_EVIDENCE, so this version cannot become the promoted pointer and
             # cannot steer -- which is the mechanism, not a convention anyone has to keep.
@@ -404,6 +417,20 @@ def _publish(job: Dict[str, Any], report: Dict[str, Any], elapsed: float) -> int
         holdout_n=report["holdout_n"],
         min_holdout_n=int(job["min_pairs"]),
         min_effect_size=float(job["min_effect_size"]),
+        # J4's fields, which this wrapper did not set until backlog 118.  `n_holdout_groups`
+        # is the FOLDED count and not `report["n_groups"]`: publishing the corpus-wide number
+        # is the defect J2 measured, since singletons inflate it without ever being tested.
+        n_holdout_groups=report["n_holdout_groups"],
+        trained_on=str(job["property_name"]),
+        # `featuriser` is left unset ON PURPOSE -- backlog 119, and it is the user's call.
+        # `asteer.features` declares none for `lig_anchor` and says why: Model A regresses on
+        # an action, an anchor set, and not on an embedding at all, so it is "absent on
+        # purpose rather than missing" and `featuriser_for_model` raises for it by name.
+        # `asteer.promotion` meanwhile refuses `featuriser is None` unconditionally.  Both
+        # are deliberate and they disagree here.  Do not resolve it by inventing a value: a
+        # `.get(..., "")` would be refused as `featuriser_unknown` instead, and a fabricated
+        # registry entry would make a model that embeds nothing claim that it does -- the
+        # class of lie the stand-in rule exists to catch.
         train_seconds_cpu=elapsed,
         promoted=False,
         notes=" ".join(filter(None, [
@@ -412,6 +439,7 @@ def _publish(job: Dict[str, Any], report: Dict[str, Any], elapsed: float) -> int
             f"scorer={job['scorer']}",
             f"pairs={report['n_pairs']}",
             f"groups={report['n_groups']}",
+            f"holdout_groups={report['n_holdout_groups']}",
             # "frozen" is now the truth and not a claim: the hook landed upstream, and
             # `itgt`'s own artifact records `encoder_frozen` beside the weights. A round with
             # a head and no encoder path cannot reach here -- `LigAnchorTask` refuses it --
