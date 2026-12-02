@@ -135,7 +135,7 @@ __all__ = [
     "Settings", "Surrogate",
     "node_specs", "resource_policy", "visible_gpus",
     "anchor_build", "affdelta_build", "preorg_build",
-    "build_surrogates", "pump", "asd_surrogates_rome", "main",
+    "build_surrogate", "build_surrogates", "pump", "asd_surrogates_rome", "main",
 ]
 
 
@@ -421,64 +421,60 @@ def _demand(task: Any, cpus: float = 1.0) -> Dict[str, Any]:
     return {"demand": {"cpus": float(cpus), "gpus": int(getattr(task, "gpus", 0) or 0)}}
 
 
-def _trainers(settings: Settings) -> Dict[str, Any]:
-    """The three drivers. No heavy import happens here; each config names its wrapper."""
+def _trainers(settings: Settings, only: Optional[str] = None) -> Dict[str, Any]:
+    """The three drivers, or one of them. No heavy import here; each config names its wrapper.
+
+    ``only`` builds **just that one**, which is what :func:`build_surrogate` needs: a caller
+    bringing up one model supplies ``min_samples`` and ``trainer_gpus`` for one model, and
+    constructing all three would raise ``KeyError`` on the other two. Found by writing the test
+    (asteer backlog 127, option 3) -- the extraction looked like it cost two spare objects, and
+    it also demanded two spare settings entries.
+
+    The configs themselves live in :func:`_one_trainer`, once: a dict literal here beside a
+    dispatch there would be two places to edit a model's wiring and one of them would be missed.
+    """
+    wanted = (only,) if only is not None else (streams.MODEL_B, streams.MODEL_C, streams.MODEL_A)
+    return {model_id: _one_trainer(settings, model_id) for model_id in wanted}
+
+
+def _one_trainer(settings: Settings, model_id: str) -> Any:
+    """One driver, so a caller that owns one model supplies settings for one model."""
     gpus = settings.trainer_gpus
-    return {
-        streams.MODEL_B: PocketPreorgTrainer(
+    if model_id == streams.MODEL_B:
+        return PocketPreorgTrainer(
             PocketPreorgConfig(
                 model_id=streams.MODEL_B,
                 registry_root=settings.registry_root,
                 properties=PREORG_PROPERTIES,
             ),
             gpus=gpus[streams.MODEL_B],
-        ),
-        streams.MODEL_C: AffDeltaTrainer(
+        )
+    if model_id == streams.MODEL_C:
+        return AffDeltaTrainer(
             AffDeltaConfig(
                 model_id=streams.MODEL_C,
                 registry_root=settings.registry_root,
                 residual_path=settings.residual_path,
-                # Not the default: `AffDeltaConfig.property_name` defaults to the *metric*
-                # ATM reports, and the label store holds the property it supersedes.
                 property_name=ABFE_PROPERTY,
             ),
             gpus=gpus[streams.MODEL_C],
-        ),
-        streams.MODEL_A: LigAnchorTrainer(
+        )
+    if model_id == streams.MODEL_A:
+        return LigAnchorTrainer(
             LigAnchorConfig(
                 model_id=streams.MODEL_A,
                 registry_root=settings.registry_root,
                 encoder_path=settings.encoder_path,
                 buffer_path=settings.buffer_path,
                 property_name=ABFE_PROPERTY,
-                # Round 1 banks and does not steer (source spec 7.3); the head switches on
-                # as a separate arm, which is a mechanism and not a convention.
-                #
-                # HARD-CODED, and what it would take to flip it is written here so that
-                # flipping it is a decision somebody takes rather than an edit somebody
-                # makes (J18). The blocker is DATA, not wiring: audit finding 4 is that the
-                # action side has zero variance, so the pairs a ranking head needs cannot
-                # be formed at all. Three preconditions, all three required:
-                #
-                #   1. a frozen encoder is loadable -- MET 2026-12-01 (itgt `6db8f51` gave
-                #      `train_head` the hook, ROME `984946c` passes `encoder_path` through
-                #      as `encoder_init` with `freeze_encoder=True`, ASD item 51 closed);
-                #   2. >= 2 anchor sets per scaffold group, with >= 8 resolved pairs --
-                #      `LigAnchorConfig.min_pairs` is that 8, and a round below it reports
-                #      insufficient evidence rather than fitting;
-                #   3. a round-1 head-disabled baseline published, to compare against.
-                #
-                # Flipping it without 2 fits a head on pairs that do not exist; without 3
-                # there is nothing to say the head helped. And note what flipping it does
-                # NOT buy: `anchor_build` refuses to serve A permanently, because A's score
-                # is comparable within a group only and carries no sigma, which
-                # `acquisition.rank` refuses a candidate for lacking. An enabled head is
-                # steering inside a round, not a served model.
                 head_enabled=False,
             ),
             gpus=gpus[streams.MODEL_A],
-        ),
-    }
+        )
+    raise KeyError(
+        f"{model_id!r} is not one of the three models this project trains: "
+        f"{[streams.MODEL_A, streams.MODEL_B, streams.MODEL_C]}"
+    )
 
 
 def _stream_build(model_id: str) -> Callable[..., streams.Predict]:
@@ -503,50 +499,82 @@ def build_surrogates(flow: Any, settings: Settings) -> List[Surrogate]:
     os.makedirs(settings.output_dir, exist_ok=True)
     os.makedirs(settings.registry_root, exist_ok=True)
 
-    built: List[Surrogate] = []
-    for model_id, trainer in _trainers(settings).items():
-        recorder = streams.checkpoint_recorder()
-        manager = rome.Manager(
-            asyncflow=flow,
-            data_config=rome.DataConfig(
-                min_samples=settings.min_samples[model_id],
-                # Selection already happened upstream, in `LabelCorpus`: a rank-based
-                # sampler over a non-contiguous subset is why this project does not use
-                # DataManager's watermark. So 'all' here is not a weaker filter, it is the
-                # absence of a second one.
-                sampling="all",
-                # The only way a row is offered twice is a crash between `take` and
-                # `commit`, which the take/commit split exists to allow. Keying on the
-                # label id makes the replay a no-op instead of a duplicated label.
-                dedup_key=_label_id,
-            ),
-            trainer_config=rome.TrainerConfig(
-                trainer=trainer,
-                checkpoint_dir=os.path.join(settings.checkpoint_root, model_id),
-                poll_interval=settings.poll_interval,
-                max_rounds=settings.max_rounds,
-                task_description=_demand(trainer),
-                on_checkpoint=recorder,
-                max_consecutive_failures=int(os.environ.get("ASD_MAX_FAILURES", 3)),
-            ),
-            stream_configs=[
-                streams.surrogate_stream(
-                    model_id, _stream_build(model_id),
-                    registry_root=settings.registry_root,
-                    num_gpus=settings.stream_gpus,
-                )
-            ],
-        )
-        built.append(Surrogate(
-            model_id=model_id,
-            manager=manager,
-            # One consumer per model over one store, each with its own `Consumed` set, and
-            # `fraction=1.0`: these are measured physics labels, and selecting the best
-            # third of a regression's own targets is a bias rather than a filter.
-            corpus=LabelCorpus(settings.label_root, model_id, fraction=1.0),
-            recorder=recorder,
-        ))
-    return built
+    return [build_surrogate(flow, settings, model_id) for model_id in _trainers(settings)]
+
+
+def build_surrogate(
+    flow: Any, settings: Settings, model_id: str, *, auto_train: Optional[bool] = None
+) -> Surrogate:
+    """One model's manager, corpus and recorder over the host's engine.
+
+    **Extracted from :func:`build_surrogates`' loop so that one surrogate can be ONE AuCaM
+    workflow** (asteer backlog 127, option 3). D3 settled that ROME's training in this project
+    is *three workflow types, not one with a model argument* -- measured 2026-11-19, jobs
+    ``24155998``/``24156746``: three resident streams plus vLLM fit with 28 task slots to spare
+    -- and a campaign cannot declare three workflows against a function that only builds all
+    three at once. `build_surrogates` is unchanged from a caller's view and still refuses
+    ``flow=None`` above, which is the reason any of this is hosted rather than standalone.
+
+    ``_trainers(settings)`` builds all three config objects and this takes one. Deliberate and
+    cheap: that function's own docstring is *"No heavy import happens here; each config names
+    its wrapper"*, so the two unused ones are a `TrainTask` instance each, and filtering inside
+    it would put a model id in a function whose job is to name all of them.
+
+    **``auto_train`` is a parameter here and has no default of its own.** ``None`` leaves
+    ROME's (`trainer.py:181`, ``True``), which is what the standalone Phase II runner wants: it
+    has no controller, so a polling loop firing at ``min_samples`` is the only thing that could
+    start a round. A campaign passes ``False``, because there the controller decides -- the
+    reason the retired `_rome_round` carried the same flag, and the thing option 2 gave away to
+    ``$ASD_MIN_SAMPLES_B``.
+    """
+    recorder = streams.checkpoint_recorder()
+    # ONE trainer object, named once: `_demand` derives the task's resource demand from the
+    # SAME instance the config holds, so two calls here would hand the manager one trainer and
+    # the policy another's demand. `only=` so that a caller bringing up ONE model need not
+    # supply `min_samples` and `trainer_gpus` for the other two.
+    trainer = _trainers(settings, only=model_id)[model_id]
+    trainer_kwargs: Dict[str, Any] = {} if auto_train is None else {"auto_train": auto_train}
+    manager = rome.Manager(
+        asyncflow=flow,
+        data_config=rome.DataConfig(
+            min_samples=settings.min_samples[model_id],
+            # Selection already happened upstream, in `LabelCorpus`: a rank-based
+            # sampler over a non-contiguous subset is why this project does not use
+            # DataManager's watermark. So 'all' here is not a weaker filter, it is the
+            # absence of a second one.
+            sampling="all",
+            # The only way a row is offered twice is a crash between `take` and
+            # `commit`, which the take/commit split exists to allow. Keying on the
+            # label id makes the replay a no-op instead of a duplicated label.
+            dedup_key=_label_id,
+        ),
+        trainer_config=rome.TrainerConfig(
+            trainer=trainer,
+            checkpoint_dir=os.path.join(settings.checkpoint_root, model_id),
+            poll_interval=settings.poll_interval,
+            max_rounds=settings.max_rounds,
+            task_description=_demand(trainer),
+            on_checkpoint=recorder,
+            max_consecutive_failures=int(os.environ.get("ASD_MAX_FAILURES", 3)),
+            **trainer_kwargs,
+        ),
+        stream_configs=[
+            streams.surrogate_stream(
+                model_id, _stream_build(model_id),
+                registry_root=settings.registry_root,
+                num_gpus=settings.stream_gpus,
+            )
+        ],
+    )
+    return Surrogate(
+        model_id=model_id,
+        manager=manager,
+        # One consumer per model over one store, each with its own `Consumed` set, and
+        # `fraction=1.0`: these are measured physics labels, and selecting the best
+        # third of a regression's own targets is a bias rather than a filter.
+        corpus=LabelCorpus(settings.label_root, model_id, fraction=1.0),
+        recorder=recorder,
+    )
 
 
 def _label_id(record: Dict[str, Any]) -> Any:

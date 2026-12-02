@@ -52,7 +52,17 @@ GROUP_KEY = "scaffold"
 #: What the anchor-emitting tool computes **from the anchor set itself**, measured from
 #: `impress_a.tools.asteer_design_agents`'s `ligand_anchor_score` metrics block. A head
 #: regressed on one of these learns to reproduce the selection rule that produced it.
-ANCHOR_OWN_METRICS = frozenset({"anchor_entropy", "n_engaged_atoms"})
+#: **`target_partition_atoms` joined the list on 2026-12-02 because the cross-repo guard caught
+#: it** (`tests/unit/test_liganchor_trainer.py::test_the_refused_targets_are_what_impress_as_
+#: anchor_tool_actually_emits`). IMPRESS `c38ef3b` added it to `liganchor_propose` as the number
+#: that says whether an anchor came from an interface target or from the deterministic
+#: placeholder -- how many atoms the target partitioned -- which makes it a property of the
+#: artifact, and so a self-regression. The guard is a copy of a list that lives in another repo
+#: and this is the first time it has fired: the metric was added there and nothing added it
+#: here, which is exactly the drift it exists to refuse.
+ANCHOR_OWN_METRICS = frozenset({
+    "anchor_entropy", "n_engaged_atoms", "target_partition_atoms",
+})
 
 _SELF_REGRESSION = (
     "regressing on the artifact's own properties would only measure compliance with our "
