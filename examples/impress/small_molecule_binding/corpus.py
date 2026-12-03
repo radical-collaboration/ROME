@@ -168,6 +168,38 @@ class LabelCorpus:
         """Every `(seq, LabelRecord)` this consumer has not taken, oldest first."""
         return list(self.queue.unconsumed(self.consumer))
 
+    def all_rows(self) -> List[Dict[str, Any]]:
+        """EVERY record in the store as a row, consumed or not, in store order.
+
+        **The DataManager is a materialised view of this store, and this is what materialises
+        it** (backlog 143). `rome.data.DataManager._add_record` rejects a duplicate rather than
+        updating it (`data.py:172-174`: `if self._is_duplicate(record): return None`), so a
+        record the trainer has already taken keeps the cluster id it was given forever. A
+        re-grouping on disk would then reach round N's new rows and not its old ones, and round
+        N would split over a MIXTURE of two groupings in which one molecule holds two ids --
+        `holdout_indices` does not refuse that, it splits on it. Rebuilding the manager from
+        the store each round is what makes a corpus-wide re-grouping true for the whole corpus.
+
+        It fixes a second thing that was never 143: ROME's accumulated corpus lives in a
+        per-run Dragon ddict (`allocate_store` makes a new one each run, with no restore path)
+        while `consumed/` persists on disk, so labels bought in one job were unusable in the
+        next -- a second job started with an empty trainer and zero owed records. The store
+        outlives the allocation; the view is rebuilt from it.
+
+        **Refused when `fraction < 1.0`.** Re-reading everything would hand the trainer exactly
+        the records the sampler was configured to skip, which is the mistake `__init__` already
+        refuses a missing `rank_by` to prevent. The three surrogates here are `fraction=1.0`
+        with a stated reason, so the rebuild is consistent with the selection in force.
+        """
+        if self.fraction < 1.0:
+            raise ValueError(
+                f"{self.consumer}: fraction={self.fraction} selects a subset, so rebuilding "
+                "the trainer from the WHOLE store would hand it the records the sampler was "
+                "configured to skip. Use take()/commit(), or set fraction=1.0 and say why"
+            )
+        return [record_to_row(seq, self.queue.store.read(seq, label_id))
+                for seq, label_id in self.queue.store.entries()]
+
     def take(self) -> CorpusBatch:
         """Select this round's batch. Marks nothing -- see `commit`."""
         pairs = self.owed()

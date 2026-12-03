@@ -396,6 +396,48 @@ def test_the_pump_moves_owed_labels_into_the_corpus_and_retires_them(tmp_path):
     assert b.manager.data.total_count == 4
 
 
+def test_the_rebuild_reaches_a_row_the_trainer_has_already_consumed(tmp_path):
+    """Backlog 143's cross-round half, against the real `DataManager`.
+
+    `_add_record` REJECTS a duplicate rather than updating it (`rome/data.py:172-174`), so a
+    consumed row keeps the cluster id it was first given forever. The controller re-groups the
+    whole store before each round; `pump` cannot carry that re-grouping, because the row is no
+    longer owed. `refresh` rebuilds the manager from the store, which is what makes the
+    corpus-wide re-grouping true for the whole corpus rather than for one round's new rows.
+    """
+    from asteer.grouping import SCAFFOLD_KEY
+    from asteer.labels import LabelQueue
+
+    settings = _settings(tmp_path)
+    queue = LabelQueue(settings.label_root)
+    for i in range(4):
+        queue.write(_label(f"lab-{i}", "preorg_rmsd", 1.0 + i * 0.1))
+    for seq, label_id in queue.store.entries():
+        queue.store.amend_grouping(seq, label_id, {
+            "sequence": "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK",
+            "scaffold": f"sl80-stale-{label_id}", "grouping_rule": "per-launch"})
+
+    surrogates = {s.model_id: s for s in runner.build_surrogates(_Flow(), settings)}
+    b = surrogates[streams.MODEL_B]
+    runner.pump(b)
+    assert b.manager.data.total_count == 4
+
+    # The pass the controller runs before it asks for a round.
+    from asteer.labels import regroup
+    assert regroup(settings.label_root).reassigned == 4
+
+    # Without the rebuild the manager still holds the stale ids: `pump` sees nothing owed,
+    # and re-adding the rows would be refused as duplicates anyway.
+    assert runner.pump(b)["owed"] == 0
+
+    stats = runner.refresh(b)
+
+    assert stats["store_rows"] == 4 and stats["accepted"] == 4
+    assert b.manager.data.total_count == 4, "a rebuild is a replacement, not an append"
+    clusters = {row["metadata"][SCAFFOLD_KEY] for row in b.corpus.all_rows()}
+    assert len(clusters) == 1 and not any(c.startswith("sl80-stale") for c in clusters)
+
+
 def test_each_model_is_owed_the_same_store_independently(tmp_path):
     """Three consumers, three `Consumed` sets: B taking a label does not retire it for C."""
     from asteer.contracts import LabelKind

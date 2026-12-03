@@ -229,6 +229,66 @@ def test_the_batch_rows_are_derived_and_the_pairs_are_the_source_of_truth(store)
 # -- CON-4 -------------------------------------------------------------------
 
 
+# -- the rebuild: the store is the corpus, the DataManager is a view of it ----
+
+
+def test_all_rows_returns_the_whole_store_consumed_or_not(store):
+    """Backlog 143's second half. `take()` is what is NEW; this is what IS.
+
+    `rome.data.DataManager._add_record` rejects a duplicate rather than updating it, so a row
+    the trainer has already consumed keeps the cluster id it was first given forever. The
+    controller re-groups the whole label store before each round; without a rebuild from the
+    store that re-grouping reaches only the round's new rows, and the round splits over a
+    MIXTURE of two groupings in which one molecule holds two ids -- which `holdout_indices`
+    does not refuse, it splits on.
+    """
+    corpus = LabelCorpus(store, B, on_summary=None)
+    corpus.commit(corpus.take())
+
+    assert corpus.owed() == []
+    rows = corpus.all_rows()
+    assert len(rows) == 9
+    assert [r["seq"] for r in rows] == sorted(r["seq"] for r in rows)
+
+
+def test_a_regrouping_on_disk_reaches_a_consumed_row_through_all_rows(store):
+    """The regression finding 2 describes, end to end: consume, re-group, re-read.
+
+    `take()` would return nothing here -- every row is consumed -- so a trainer rebuilt from
+    what it is owed would keep the stale ids, which is the whole defect.
+    """
+    from asteer.grouping import SCAFFOLD_KEY
+    from asteer.labels import LabelQueue, regroup
+
+    queue = LabelQueue(store)
+    for seq, label_id in queue.store.entries():
+        record = queue.store.read(seq, label_id)
+        queue.store.amend_grouping(seq, label_id, {
+            "sequence": "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK",
+            "scaffold": f"sl80-stale-{record.node_id}",
+            "sequence_sha256": "0" * 64, "grouping_rule": "per-launch",
+        })
+
+    corpus = LabelCorpus(store, B, on_summary=None)
+    corpus.commit(corpus.take())
+    assert corpus.take().rows == (), "every row is consumed; take() is blind to them"
+
+    pass_ = regroup(store)
+
+    assert pass_.reassigned == 9
+    clusters = {r["metadata"][SCAFFOLD_KEY] for r in corpus.all_rows()}
+    assert len(clusters) == 1, "one sequence is one cluster, and the rebuild sees it"
+    assert not any(c.startswith("sl80-stale") for c in clusters)
+
+
+def test_rebuilding_from_the_whole_store_is_refused_under_a_sampler(tmp_path):
+    """It would hand the trainer exactly the records the sampler was configured to skip."""
+    corpus = LabelCorpus(tmp_path, C, fraction=0.5, rank_by={"value": "low"},
+                         on_summary=None)
+    with pytest.raises(ValueError, match="configured to skip"):
+        corpus.all_rows()
+
+
 def test_importing_the_hook_pulls_in_no_scientific_stack():
     """CON-4, in a cold interpreter because an earlier test here may have imported anything.
 

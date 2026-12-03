@@ -135,7 +135,7 @@ __all__ = [
     "Settings", "Surrogate",
     "node_specs", "resource_policy", "visible_gpus",
     "anchor_build", "affdelta_build", "preorg_build",
-    "build_surrogate", "build_surrogates", "pump", "asd_surrogates_rome", "main",
+    "build_surrogate", "build_surrogates", "pump", "refresh", "asd_surrogates_rome", "main",
 ]
 
 
@@ -597,6 +597,44 @@ def pump(surrogate: Surrogate) -> Dict[str, Any]:
     taken = surrogate.corpus.commit(batch)
     return {"model_id": surrogate.model_id, "owed": len(batch),
             "added": len(accepted), "consumed_total": taken}
+
+
+def refresh(surrogate: Surrogate) -> Dict[str, Any]:
+    """Rebuild this model's ROME corpus from the label store, in full.
+
+    **The store is the corpus; the DataManager is a materialised view of it** (backlog 143).
+    That is a change to an invariant somebody wrote down on purpose, so it is stated here
+    rather than left to be inferred.
+
+    `rome.data.DataManager._add_record` REJECTS a duplicate rather than updating it
+    (`data.py:172-174`), so a record the trainer has already taken keeps the cluster id it was
+    first given, forever. The controller re-groups the whole label store before each round --
+    it has to, because a cluster id is content-addressed over its own members and a
+    single-linkage component changes as designs are added -- and without this rebuild that
+    re-grouping would reach the round's NEW rows only. The round would then split over a
+    mixture of two groupings in which one molecule holds two ids, and `holdout_indices` does
+    not refuse that: it splits on it, and the leakage is invisible in the reported numbers.
+
+    `clear()` then `add_training_batch(all_rows())`, and the order matters only in that there
+    is no window where the manager holds a half corpus a trainer could read: this runs between
+    rounds, on the same process that starts them.
+
+    **`take`/`commit` stay and still buy their stated property.** They are what track what is
+    NEW -- the `owed`/`added` accounting, and a crashed round replaying as a no-op -- and
+    `pump` is still what moves a label from owed to consumed. What no longer depends on them
+    is the trainer's corpus. A happy side effect: a round now survives a restart, because the
+    accumulated corpus lived in a per-run Dragon ddict with no restore path while `consumed/`
+    persisted on disk, so labels bought in one job were unusable in the next.
+    """
+    manager = surrogate.manager
+    rows = surrogate.corpus.all_rows()
+    removed = manager.data.clear()
+    accepted = manager.add_training_batch(list(rows))
+    print(f"[ASD] {surrogate.model_id}: rebuilt corpus from the label store -- "
+          f"{len(rows)} row(s) in the store, {removed} dropped, {len(accepted)} accepted",
+          flush=True)
+    return {"model_id": surrogate.model_id, "store_rows": len(rows),
+            "dropped": removed, "accepted": len(accepted)}
 
 
 def report(surrogates: List[Surrogate]) -> str:
