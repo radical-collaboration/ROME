@@ -40,7 +40,9 @@ TRAIN_COMPLETE_MARKER = "train_complete"
 
 __all__ = ["run_round", "main", "scaffold_split", "evaluate", "Ensemble", "Bundle",
            "load_state", "preorg_predictor", "STATE_NAME", "TRAIN_COMPLETE_MARKER",
-           "DERIVED_PROPERTY", "SCALE_FLOOR", "SERVED_PROPERTIES"]
+           "DERIVED_PROPERTY", "SCALE_FLOOR", "SERVED_PROPERTIES",
+           "PRIOR_NAME", "PRIOR_VALUES", "write_prior"]
+
 
 #: Where a published version keeps its weights. `ModelRegistry.version_dir` reserves the
 #: directory and deliberately prescribes no format -- *"a trainer writes its weights in here
@@ -64,6 +66,41 @@ DERIVED_PROPERTY = "induced_fit_risk"
 #: perfectly good number and a different one from the judgement over three, and giving it the
 #: same name is how a metric quietly changes meaning between versions.
 SERVED_PROPERTIES: tuple = ("preorg_rmsd", "rotamer_entropy", "ligand_rmsf")
+
+#: Where a prior keeps its constants, beside the weights a fitted version would write. A file
+#: rather than a constant in this module, so the registry records what was actually served: a
+#: reader of `v0/prior.json` sees the numbers without reading this code at the right commit.
+PRIOR_NAME = "prior.json"
+
+#: **The flat prior Model B serves before it has data** (asteer backlog, 2026-12-06,
+#: `plans/2026-12-06-model-b-prior-episode.md` in the integration repo).
+#:
+#: The three measured quantities are the MEANS of every MD label this project holds: **12 runs
+#: over 4 distinct designs**, jobs `24534335` and `24877649`, all four designs from one job so
+#: **one group**, against promotion bars of 8 held-out points in 4 groups. That is why a prior
+#: exists at all -- the corpus cannot grow until the loop runs and the loop cannot run until
+#: `preorg_score` gets an answer.
+#:
+#: **At the PRE-162 label definition**, and this is recorded rather than silently refreshed:
+#: IMPRESS `5990dd3` moved the labels onto the second half of each run, which raises
+#: `preorg_rmsd` by up to 21%. The numbers are not recomputed because a FLAT prior ties every
+#: node on every objective, so its values change no ranking -- only the record of where they
+#: came from, which is here.
+#:
+#: **Flat, and that is a decision rather than laziness.** `preorg_score` feeds the FK potential,
+#: so a prior that varied with pocket geometry would choose which designs get labelled -- and
+#: that corpus is what the real Model B is then fitted on. A constant potential gives uniform
+#: particle weights, so resampling is a no-op and the sampler is plain diffusion: no
+#: information, therefore no gradient.
+#:
+#: `induced_fit_risk` is **0.0** by construction. The risk is a judgement z-scored against the
+#: corpus scale (decision L2), and the corpus mean's z-score is zero.
+PRIOR_VALUES: Dict[str, float] = {
+    "preorg_rmsd": 1.401,
+    "rotamer_entropy": 0.187,
+    "ligand_rmsf": 0.908,
+    DERIVED_PROPERTY: 0.0,
+}
 
 #: The smallest standard deviation a property's corpus may have before the z-score stops
 #: meaning anything. A corpus whose labels are all equal has no scale, and dividing by zero
@@ -345,6 +382,96 @@ def load_state(version_dir: str, manifest: Any = None) -> Bundle:
     return Bundle(ensembles, state.get("scale") or {}, state.get("featuriser", ""))
 
 
+def write_prior(registry_root: str, model_id: str,
+                values: Optional[Dict[str, float]] = None) -> int:
+    """Publish a version with **no corpus**: the flat prior, unpromoted, as `v0`.
+
+    **Published, not promoted.** `ModelRegistry.publish` refuses a manifest that claims to be
+    promoted, and only the controller moves the pointer (CON-6). A prior is admitted by
+    `asteer.promotion.decide` like anything else -- under `PromotionBars(allow_prior_model=True)`,
+    which a campaign sets in its own code -- and the decision it returns names the rule
+    `prior_model_allowed`, so a prior promotion is greppable in provenance.
+
+    **`featuriser` and `trained_on` are left `None`, and that is the honest statement.** This
+    version reads no features and fitted nothing. The gate's prior rule is checked above
+    `featuriser_unnamed` and `target_unnamed` precisely so a prior never has to claim
+    `pocket-geom-1` over nine columns it ignores -- which would be the one lie the whole gate
+    exists to catch.
+
+    Returns the version number written. `v0` when the registry is empty, which is also where
+    `_next_version` would have put the first real round -- so a prior pushes the first fitted
+    version to `v1` and sorts below it rather than colliding with it.
+    """
+    import datetime  # noqa: PLC0415
+
+    from asteer.contracts import ModelManifest  # noqa: PLC0415
+    from asteer.registry import ModelRegistry  # noqa: PLC0415
+
+    payload = dict(PRIOR_VALUES if values is None else values)
+    missing = [p for p in (*SERVED_PROPERTIES, DERIVED_PROPERTY) if p not in payload]
+    if missing:
+        raise ValueError(
+            f"a prior must carry every key `preorg_score` puts in `metrics_reported`; "
+            f"missing {missing}. Serving three and omitting the fourth is an integrity "
+            "failure by the toolkit's own rule, and a prior is not exempt from it"
+        )
+    registry = ModelRegistry(registry_root)
+    version = (max(existing) + 1) if (existing := registry.versions(model_id)) else 0
+    manifest = ModelManifest(
+        model_id=model_id,
+        version=version,
+        trained_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        corpus_size=0,
+        git_sha="",
+        featuriser=None,
+        trained_on=None,
+        notes=("flat prior: constants, fitted on nothing, so the design chain has something to "
+               "consult before the first label exists. Retired by the first version clearing "
+               "the gate's min_holdout_n and min_holdout_groups on a measured property "
+               "(asteer plans/2026-12-06-model-b-prior-episode.md)"),
+    )
+    registry.publish(manifest)
+    # Written AFTER publish, so a directory that exists always holds a readable manifest: the
+    # reverse order leaves `promoted()` able to name a version whose manifest is not there yet.
+    path = os.path.join(str(registry.version_dir(model_id, version)), PRIOR_NAME)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, indent=2, sort_keys=True)
+    return version
+
+
+def _prior_predictor(version_dir: str):
+    """`features -> (values, {})` from `prior.json`. No torch, no featuriser, no sigma.
+
+    **No sigma is the decision and not an omission** (2026-12-06). `preorg_score`'s spec already
+    describes this case -- `sigma_preorg` is *"reported when B is calibrated, omitted when it is
+    not"* and is deliberately absent from `metrics_reported`. A prior is uncalibrated by
+    construction, and `ServedModel.respond` turns an empty mapping into no sigmas at all, so the
+    client writes no `sigma_preorg` and nothing downstream reads a confidence that does not
+    exist.
+    """
+    path = os.path.join(version_dir, PRIOR_NAME)
+    if not os.path.exists(path):
+        raise ValueError(
+            f"{version_dir} declares corpus_size 0 but holds no {PRIOR_NAME}, so there is "
+            "nothing to serve. A prior keeps its constants in the version directory precisely "
+            "so the registry records what was served; refusing here is the loud failure"
+        )
+    with open(path, encoding="utf-8") as fh:
+        values = {str(k): float(v) for k, v in json.load(fh).items()}
+    missing = [p for p in (*SERVED_PROPERTIES, DERIVED_PROPERTY) if p not in values]
+    if missing:
+        raise ValueError(
+            f"{path} is missing {missing}, and `preorg_score` requires all four in "
+            "`metrics_reported`. Serving three keys and omitting the fourth is an integrity "
+            "failure by the toolkit's own rule"
+        )
+
+    def predict(features):  # noqa: ARG001 -- a flat prior reads no features, by decision
+        return dict(values), {}
+
+    return predict
+
+
 def preorg_predictor(version_dir: str, manifest: Any = None):
     """The `build` a stream is handed: a version directory in, `features -> values` out.
 
@@ -375,7 +502,19 @@ def preorg_predictor(version_dir: str, manifest: Any = None):
     A payload `embed` refuses raises out of the stream, which `streams.serve_requests` turns
     into a failed response for that request alone. That is the right blast radius: one client
     sent something unfeaturisable, and the other two surrogates keep serving.
+
+    **A manifest declaring `corpus_size == 0` is served as a prior and returns first**, before
+    any of the above. See `_prior_predictor`.
     """
+    # **A version with no corpus is a prior, and it branches BEFORE anything else.** Ahead of
+    # `load_state` so it imports no torch -- a prior's stream task holds a concurrent-task slot
+    # and should not also hold a CUDA context -- and ahead of the featuriser check, which has
+    # nothing to check: a flat prior reads no features, so its manifest names no featuriser and
+    # there is no pair to compare. `asteer.promotion` admits such a version only under a
+    # campaign's declared `allow_prior_model`, so nothing reaches here by accident.
+    if getattr(manifest, "corpus_size", None) == 0:
+        return _prior_predictor(version_dir)
+
     from asteer.features import embed, featuriser_for_model  # noqa: PLC0415
 
     ensemble = load_state(version_dir, manifest)

@@ -874,3 +874,142 @@ def test_the_manifest_names_every_property_the_round_fitted(tmp_path):
     assert decide(intruder).rule == "substitute_target", (
         "two of its own and one of somebody else's is not promotable on the strength of two"
     )
+
+
+# -- the flat prior: a version with no corpus (asteer 2026-12-06) ------------
+
+
+def test_a_prior_is_published_unpromoted_and_names_neither_featuriser_nor_target(tmp_path):
+    """Every `None` on a prior's manifest is the honest statement, not a gap.
+
+    It reads no features and fitted nothing, and the gate's prior rule sits above
+    `featuriser_unnamed` and `target_unnamed` precisely so it never has to claim
+    `pocket-geom-1` over nine columns it ignores.
+    """
+    from examples.impress.small_molecule_binding.preorg_train_wrapper import (
+        PRIOR_NAME, PRIOR_VALUES, write_prior)
+
+    root = str(tmp_path / "registry")
+    assert write_prior(root, "pocket_preorg") == 0, "an empty registry puts the prior at v0"
+
+    registry = ModelRegistry(root)
+    manifest = registry.read_manifest("pocket_preorg", 0)
+    assert manifest.corpus_size == 0
+    assert manifest.featuriser is None and manifest.trained_on is None
+    assert not manifest.promoted, "publish is not promote (CON-6); only the controller moves it"
+    assert registry.promoted("pocket_preorg") is None
+    assert "Retired by" in manifest.notes, "the exit condition rides on the version itself"
+
+    written = json.loads(
+        (Path(registry.version_dir("pocket_preorg", 0)) / PRIOR_NAME).read_text())
+    assert written == PRIOR_VALUES, "the constants live in the registry, not only in the code"
+
+
+def test_a_prior_leaves_the_first_fitted_version_at_v1(tmp_path):
+    """`_next_version` is `max + 1`, so a prior at v0 sorts below the first real round."""
+    from examples.impress.small_molecule_binding.preorg_train_wrapper import write_prior
+
+    root = str(tmp_path / "registry")
+    write_prior(root, "pocket_preorg")
+    assert write_prior(root, "pocket_preorg") == 1, (
+        "a second prior must take the next number rather than overwrite the first: a version "
+        "is written once"
+    )
+
+
+def test_the_prior_serves_four_values_and_no_sigma_without_importing_torch(tmp_path):
+    """**The decision, as a property of the code path.**
+
+    `sigma_preorg` is "reported when B is calibrated, omitted when it is not" by
+    `preorg_score`'s own spec, and a prior is uncalibrated by construction. Empty sigmas are
+    what make `PreorgScoreAgent._metrics` write none.
+
+    And the branch is taken BEFORE `load_state`, so a prior's stream task holds no CUDA
+    context. Asserted in a cold subprocess, because `torch` resident from another test in the
+    same session would make an in-process check say nothing.
+    """
+    from examples.impress.small_molecule_binding.preorg_train_wrapper import (
+        DERIVED_PROPERTY, PRIOR_VALUES, SERVED_PROPERTIES, preorg_predictor, write_prior)
+
+    root = str(tmp_path / "registry")
+    write_prior(root, "pocket_preorg")
+    registry = ModelRegistry(root)
+    manifest = registry.read_manifest("pocket_preorg", 0)
+
+    predict = preorg_predictor(str(registry.version_dir("pocket_preorg", 0)), manifest)
+    values, sigmas = predict({"structure": "/does/not/exist.pdb", "pocket_selection": ""})
+    assert values == PRIOR_VALUES
+    assert set(values) == {*SERVED_PROPERTIES, DERIVED_PROPERTY}
+    assert sigmas == {}, "a prior reports no sigma; an empty mapping is how that reaches CON-5"
+    # A flat prior reads no features, so an unreadable structure is not an error.
+    assert predict({"structure": "/also/missing.pdb"})[0] == PRIOR_VALUES
+
+    script = (
+        "import sys, json\n"
+        f"sys.path.insert(0, {str(Path(__file__).resolve().parents[2])!r})\n"
+        "from asteer.registry import ModelRegistry\n"
+        "from examples.impress.small_molecule_binding.preorg_train_wrapper import "
+        "preorg_predictor\n"
+        f"r = ModelRegistry({root!r})\n"
+        "m = r.read_manifest('pocket_preorg', 0)\n"
+        "p = preorg_predictor(str(r.version_dir('pocket_preorg', 0)), m)\n"
+        "p({'structure': 'x'})\n"
+        "print('torch' in sys.modules)\n"
+    )
+    out = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.strip() == "False", (
+        "serving a prior imported torch: the branch is above `load_state` so a prior's stream "
+        "task does not hold a CUDA context for the whole campaign"
+    )
+
+
+def test_a_prior_directory_without_its_constants_refuses_rather_than_serving_a_default(tmp_path):
+    """The loud failure. A silent default here is the whole class `StreamUnavailable` exists for."""
+    from examples.impress.small_molecule_binding.preorg_train_wrapper import (
+        PRIOR_NAME, preorg_predictor, write_prior)
+
+    root = str(tmp_path / "registry")
+    write_prior(root, "pocket_preorg")
+    registry = ModelRegistry(root)
+    version_dir = Path(registry.version_dir("pocket_preorg", 0))
+    (version_dir / PRIOR_NAME).unlink()
+
+    with pytest.raises(ValueError, match=PRIOR_NAME):
+        preorg_predictor(str(version_dir), registry.read_manifest("pocket_preorg", 0))
+
+
+def test_a_prior_missing_one_of_the_four_metrics_is_refused_at_write_and_at_load(tmp_path):
+    """Three keys and not the fourth is an integrity failure by the toolkit's own rule, and a
+    prior is not exempt from it."""
+    from examples.impress.small_molecule_binding.preorg_train_wrapper import (
+        DERIVED_PROPERTY, PRIOR_NAME, PRIOR_VALUES, preorg_predictor, write_prior)
+
+    root = str(tmp_path / "registry")
+    short = {k: v for k, v in PRIOR_VALUES.items() if k != DERIVED_PROPERTY}
+    with pytest.raises(ValueError, match=DERIVED_PROPERTY):
+        write_prior(root, "pocket_preorg", short)
+
+    write_prior(root, "pocket_preorg")
+    registry = ModelRegistry(root)
+    version_dir = Path(registry.version_dir("pocket_preorg", 0))
+    (version_dir / PRIOR_NAME).write_text(json.dumps(short))
+    with pytest.raises(ValueError, match=DERIVED_PROPERTY):
+        preorg_predictor(str(version_dir), registry.read_manifest("pocket_preorg", 0))
+
+
+def test_the_prior_constants_are_inside_the_range_the_md_labels_measured():
+    """A guard on the numbers themselves, so a later edit cannot quietly move them off the data.
+
+    The three measured quantities are means over the 12 MD runs of jobs 24534335 and 24877649
+    (4 designs, 1 group). The ranges below are those runs'. `induced_fit_risk` is 0.0 by
+    construction: the risk is z-scored against the corpus scale, and the mean's z is zero.
+    """
+    from examples.impress.small_molecule_binding.preorg_train_wrapper import (
+        DERIVED_PROPERTY, PRIOR_VALUES)
+
+    for name, (low, high) in {"preorg_rmsd": (0.694, 2.094),
+                              "rotamer_entropy": (0.110, 0.291),
+                              "ligand_rmsf": (0.460, 1.961)}.items():
+        assert low <= PRIOR_VALUES[name] <= high, (name, PRIOR_VALUES[name])
+    assert PRIOR_VALUES[DERIVED_PROPERTY] == 0.0
