@@ -129,6 +129,49 @@ def test_three_managers_three_trainers_three_streams_on_a_laptop(tmp_path):
         assert s.manager._stream_configs[0].name == s.model_id
 
 
+def test_each_half_builds_alone(tmp_path):
+    """THE SPLIT asteer item 175 ASKED FOR, and ROME was already built for it.
+
+    `Manager`'s own docstring says streams *"can equally be started later ... or omitted
+    entirely by workflows that only want the data + training halves"*. The campaign now serves
+    the model from the driver -- because a resident AuCaM workflow is charged its resources
+    times its wall, which auto-cancelled the stream at exactly thirty minutes of job
+    `25094107` -- and asks for one finite training round when it decides to retrain.
+
+    **Mutation: hand the serving manager a trainer config and it starts a round nobody asked
+    for**, in a process that is holding the stream the design chain is scoring against.
+    """
+    serving = runner.build_serving(_Flow(), _settings(tmp_path), streams.MODEL_B)
+    # `Manager.start` starts a trainer only when one is configured (`manager.py:183`), so a
+    # `trainer` of None is the whole guarantee rather than a proxy for it.
+    assert serving.manager.trainer.config.trainer is None, "a serving manager that can train"
+    assert [c.name for c in serving.manager._stream_configs] == [streams.MODEL_B]
+
+    training = runner.build_training(_Flow(), _settings(tmp_path), streams.MODEL_B)
+    assert training.manager._stream_configs == [], "a training round brought a stream up"
+    assert training.manager.trainer.config.trainer is not None
+    assert training.manager.trainer.config.auto_train is False, (
+        "a round the controller asked for must not also poll for its own")
+
+
+def test_a_manager_with_neither_half_is_refused_by_name(tmp_path):
+    """`serve=False, train=False` is a manager that does nothing, and a surrogate that does
+    nothing is a slot held open: the thing this split exists to stop."""
+    with pytest.raises(ValueError, match="asked for neither half"):
+        runner.build_surrogate(_Flow(), _settings(tmp_path), streams.MODEL_B,
+                               serve=False, train=False)
+
+
+def test_the_two_halves_read_the_same_corpus(tmp_path):
+    """The seam between them is the label store on disk, not shared state -- which is what
+    makes serving in one process and training in another cost nothing to arrange."""
+    serving = runner.build_serving(_Flow(), _settings(tmp_path), streams.MODEL_B)
+    training = runner.build_training(_Flow(), _settings(tmp_path), streams.MODEL_B)
+    assert (serving.manager.data.config.min_samples
+            == training.manager.data.config.min_samples)
+    assert serving.manager.data.config.dedup_key is training.manager.data.config.dedup_key
+
+
 def test_every_manager_is_handed_the_one_engine_so_none_builds_its_own(tmp_path):
     """`manager.py:205` builds an engine only when nobody handed one over. CON-1."""
     flow = _Flow()

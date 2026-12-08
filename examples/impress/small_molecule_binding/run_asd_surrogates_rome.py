@@ -502,8 +502,41 @@ def build_surrogates(flow: Any, settings: Settings) -> List[Surrogate]:
     return [build_surrogate(flow, settings, model_id) for model_id in _trainers(settings)]
 
 
+def build_serving(flow: Any, settings: Settings, model_id: str) -> Surrogate:
+    """The INFERENCE half alone: one stream, no trainer (asteer backlog 175).
+
+    For a host that serves a model for the whole length of a job while something else decides
+    when to retrain it. ``Manager.start`` starts a trainer only when one is configured
+    (`manager.py:184`), so a manager built without one brings up its stream and nothing else.
+
+    The weights come from the registry and not from this object: `streams.load_promoted`
+    *"takes the pointer as its authority and the handed path as a trigger only"*, so a version
+    published by another process -- or in another job -- is served as soon as the stream is
+    told to look. That is the whole reason the two halves can be separated at all.
+    """
+    return build_surrogate(flow, settings, model_id, train=False)
+
+
+def build_training(flow: Any, settings: Settings, model_id: str) -> Surrogate:
+    """The TRAINING half alone: corpus, trainer and recorder, no stream (asteer backlog 175).
+
+    For one round in a finite workflow. It needs no state from the serving half and keeps none
+    of its own between rounds: `LabelCorpus.rebuild` reads the whole store back, because *"the
+    store is the corpus; the DataManager is a materialised view of it"* (backlog 143), and
+    `consumed/` is on disk, which is what makes a round that is a separate process -- or a
+    separate job -- the ordinary case rather than a recovery path.
+    """
+    return build_surrogate(flow, settings, model_id, serve=False, auto_train=False)
+
+
 def build_surrogate(
-    flow: Any, settings: Settings, model_id: str, *, auto_train: Optional[bool] = None
+    flow: Any,
+    settings: Settings,
+    model_id: str,
+    *,
+    auto_train: Optional[bool] = None,
+    serve: bool = True,
+    train: bool = True,
 ) -> Surrogate:
     """One model's manager, corpus and recorder over the host's engine.
 
@@ -526,14 +559,41 @@ def build_surrogate(
     start a round. A campaign passes ``False``, because there the controller decides -- the
     reason the retired `_rome_round` carried the same flag, and the thing option 2 gave away to
     ``$ASD_MIN_SAMPLES_B``.
+
+    **``serve`` and ``train`` select the halves** (asteer backlog 175), and both default to on,
+    so every existing caller gets what it got before. Prefer :func:`build_serving` and
+    :func:`build_training` at a call site: they say which half is wanted in their name, and
+    this function stays the one place the two halves are configured, so a number read by one
+    is the same number read by the other. Turning both off is refused rather than returning a
+    manager with nothing in it.
     """
+    if not (serve or train):
+        raise ValueError(
+            f"build_surrogate({model_id!r}) was asked for neither half: serve=False and "
+            "train=False leaves a manager with no stream and no trainer, which starts, "
+            "reports healthy and does nothing"
+        )
     recorder = streams.checkpoint_recorder()
     # ONE trainer object, named once: `_demand` derives the task's resource demand from the
     # SAME instance the config holds, so two calls here would hand the manager one trainer and
     # the policy another's demand. `only=` so that a caller bringing up ONE model need not
     # supply `min_samples` and `trainer_gpus` for the other two.
-    trainer = _trainers(settings, only=model_id)[model_id]
+    trainer = _trainers(settings, only=model_id)[model_id] if train else None
     trainer_kwargs: Dict[str, Any] = {} if auto_train is None else {"auto_train": auto_train}
+    trainer_config = (
+        rome.TrainerConfig(
+            trainer=trainer,
+            checkpoint_dir=os.path.join(settings.checkpoint_root, model_id),
+            poll_interval=settings.poll_interval,
+            max_rounds=settings.max_rounds,
+            task_description=_demand(trainer),
+            on_checkpoint=recorder,
+            max_consecutive_failures=int(os.environ.get("ASD_MAX_FAILURES", 3)),
+            **trainer_kwargs,
+        )
+        if train
+        else None
+    )
     manager = rome.Manager(
         asyncflow=flow,
         data_config=rome.DataConfig(
@@ -548,23 +608,14 @@ def build_surrogate(
             # label id makes the replay a no-op instead of a duplicated label.
             dedup_key=_label_id,
         ),
-        trainer_config=rome.TrainerConfig(
-            trainer=trainer,
-            checkpoint_dir=os.path.join(settings.checkpoint_root, model_id),
-            poll_interval=settings.poll_interval,
-            max_rounds=settings.max_rounds,
-            task_description=_demand(trainer),
-            on_checkpoint=recorder,
-            max_consecutive_failures=int(os.environ.get("ASD_MAX_FAILURES", 3)),
-            **trainer_kwargs,
-        ),
+        trainer_config=trainer_config,
         stream_configs=[
             streams.surrogate_stream(
                 model_id, _stream_build(model_id),
                 registry_root=settings.registry_root,
                 num_gpus=settings.stream_gpus,
             )
-        ],
+        ] if serve else [],
     )
     return Surrogate(
         model_id=model_id,
