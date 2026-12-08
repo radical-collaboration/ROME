@@ -501,3 +501,88 @@ def test_results_survive_stop_until_close(namespace, asyncflow):
         return drained
 
     assert sorted(o["result"] for o in asyncio.run(scenario())) == [2, 4, 6, 8]
+
+
+# -- the driver never scans a dictionary the task pops from ----------------
+#
+# asteer item 166.  `Stream.report()` is called from a campaign driver's event
+# loop; the `pending` figure used to be `len(self._requests.keys())`, so the
+# driver scanned a sub-namespace the task pops from.  On 2026-12-07 that scan
+# stopped returning (job 25077309) and took the campaign's logging and reaping
+# with it for 31 minutes.  Why it never returned is NOT established -- these
+# tests pin the property that followed from it: the count is made by the popper
+# and read by everyone else.
+
+
+class _ScanCountingDict(dict):
+    """A mapping that records every full key scan made against it."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.scans = 0
+
+    def keys(self):
+        self.scans += 1
+        return super().keys()
+
+
+def test_report_never_scans_the_shared_dictionary(asyncflow):
+    """The property, not the implementation: zero key scans per `report()`.
+
+    Written this way on purpose.  Asserting "pending is read from a key" would
+    pass again the moment somebody adds a second scan somewhere else in the
+    call; counting scans fails for any of them.
+    """
+    from rome.utils import Namespace
+
+    # THE COUNTER GOES ON THE GROUP'S OWN DICTIONARY, not the manager's.  Stream
+    # traffic is deliberately kept out of the manager's dictionary
+    # (`test_stream_traffic_stays_out_of_the_managers_dictionary`), so counting
+    # scans of the root would read 0 whatever `pending` did -- which is what the
+    # first draft of this test did, and the mutation below caught it.
+    backing = _ScanCountingDict()
+    stream = Stream(Namespace({}, "rome|"), asyncflow)
+
+    async def scenario():
+        await stream.start(
+            StreamConfig(name="infer", ddict=backing,
+                         process_func=lambda xs: xs, poll_interval=0.01)
+        )
+        await _settle(lambda: stream.get_status() == [StreamStatus.RUNNING])
+        # The task's own claims scan, and are entitled to: reset here so what is
+        # counted is `report()` alone.  Nothing awaits between here and the read,
+        # so no task iteration can interleave.
+        backing.scans = 0
+        out = stream.report()
+        scanned = backing.scans
+        await stream.stop()
+        return out, scanned
+
+    report, scans = asyncio.run(scenario())
+    assert scans == 0
+    assert report["infer"]["tasks"] == 1
+
+
+def test_a_replica_publishes_the_depth_it_saw_and_nobody_else_counts(namespace):
+    """A depth of 0 nobody has measured is not the same claim as a measured 0."""
+    from rome.stream import StreamTask
+
+    config = StreamConfig(name="infer", process_func=lambda xs: xs)
+    task = StreamTask(0, config, namespace.namespace("infer"), namespace)
+
+    # Never claimed: unknown, and the timestamp is what says so.
+    assert task.pending == 0
+    assert task.pending_observed_at is None
+
+    for rid in ("r1", "r2", "r3"):
+        task.submit(rid, rid.upper())
+    # Submitting does not publish: the driver and the client do not count.
+    assert task.pending_observed_at is None
+
+    taken = task.claim(limit=2)
+    assert len(taken) == 2
+    assert task.pending == 1
+    assert task.pending_observed_at is not None
+
+    assert len(task.claim(limit=2)) == 1
+    assert task.pending == 0

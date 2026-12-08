@@ -42,6 +42,7 @@ from rome.utils import (
     MODEL_PATH_KEY,
     MODEL_VERSION_KEY,
     Namespace,
+    _MISSING,
     resource_description,
     submit_task,
 )
@@ -54,6 +55,24 @@ OUTPUT_NS = "out"
 """Sub-namespace holding one key per finished result."""
 STATUS_NS = "status"
 """Sub-namespace holding one key per replica's status."""
+PENDING_NS = "pending"
+"""Sub-namespace holding one key per replica's last observed queue depth.
+
+**Written by the task, read by the driver, and that direction is the whole point**
+(asteer item 166). The depth used to be computed where it was read --
+``len(self._requests.keys())`` -- which made the *driver* scan a sub-namespace the
+*task* pops from. Two things were wrong with that and only one of them was the hang.
+
+A Dragon ``DDict.keys()`` scan **silently returns a truncated list** when another
+client pops concurrently (``rome/data.py`` says so in a warning, with a measured
+scan that returned 39 of 400 keys and reported success), and ``claim`` is exactly
+such a popper -- so the number could be short without saying so. And on
+2026-12-07 that scan stopped returning at all, inside the campaign driver's event
+loop, taking the whole campaign's logging and reaping with it for the rest of a
+one-hour allocation (job 25077309; 32 consecutive ``faulthandler`` dumps in the
+same frame). **Why it never returned is NOT established** and nothing here claims
+it: this moves the count to the one process whose scan cannot race itself.
+"""
 
 DEFAULT_STREAM_DDICT_KWARGS: Dict[str, Any] = {
     "managers_per_node": 1,
@@ -266,6 +285,7 @@ class StreamTask:
         self._requests = ddict.namespace(REQUEST_NS, index)
         self._outputs = ddict.namespace(OUTPUT_NS)
         self._status_key = f"{STATUS_NS}|{index}"
+        self._pending_key = f"{PENDING_NS}|{index}"
         self.status = StreamStatus.NOT_STARTED
 
     # -- crossing a process boundary ----------------------------------------
@@ -310,19 +330,74 @@ class StreamTask:
 
     @property
     def pending(self) -> int:
-        return len(self._requests.keys())
+        """Queue depth as the task last observed it -- **one key read, never a scan**.
+
+        ``0`` both when the queue is empty and when the task has not claimed yet;
+        :attr:`pending_observed_at` is what tells those apart, and a caller that
+        cares must look at it. See :data:`PENDING_NS` for why this is not counted
+        here any more (asteer item 166).
+        """
+        record = self.ddict.get(self._pending_key)
+        if not isinstance(record, dict):
+            return 0
+        try:
+            return max(0, int(record.get("depth", 0)))
+        except (TypeError, ValueError):  # pragma: no cover - defensive
+            return 0
+
+    @property
+    def pending_observed_at(self) -> Optional[float]:
+        """When the task last published :attr:`pending`, or ``None`` if it never has.
+
+        **A stale number that looks live is worse than no number**, which is why the
+        depth carries its own timestamp rather than being reported bare.
+        """
+        record = self.ddict.get(self._pending_key)
+        if not isinstance(record, dict):
+            return None
+        try:
+            return float(record["at"])
+        except (KeyError, TypeError, ValueError):  # pragma: no cover - defensive
+            return None
+
+    def publish_pending(self, depth: int) -> None:
+        """Record the queue depth this task just observed. Task-side only."""
+        self.ddict[self._pending_key] = {"depth": max(0, int(depth)),
+                                         "at": time.time()}
 
     def submit(self, request_id: str, payload: Any) -> None:
         self._requests[request_id] = payload
 
     def claim(self, limit: Optional[int] = None) -> List[Tuple[str, Any]]:
-        """Pop pending requests for this task.
+        """Pop pending requests for this task, and publish what was left behind.
 
         Popping is what makes a request owned: each key is removed by exactly
         one claimer, so replicas never double-process a request.
+
+        **The key list is spelled out here rather than delegated to**
+        ``Namespace.drain`` **so the count it already costs is observable.** This
+        task is the popper, so this is the one scan of ``_requests`` that cannot
+        race another client -- which makes it the only place entitled to say how
+        deep the queue is (:data:`PENDING_NS`, asteer item 166). Nothing extra is
+        read: ``drain`` lists the same keys and throws the length away.
+
+        ``drain`` itself is deliberately left alone; other callers use it and this
+        is not a refactor.
         """
         limit = limit or self.config.batch_size
-        return self._requests.drain(limit=limit)
+        keys = self._requests.keys()
+        out: List[Tuple[str, Any]] = []
+        for key in keys:
+            if len(out) >= limit:
+                break
+            value = self._requests.pop(key, _MISSING)
+            if value is not _MISSING:
+                out.append((key, value))
+        # What this task SAW remaining, not what the queue holds now -- another
+        # client may submit between the scan and this write, which is exactly why
+        # the figure is stamped with its own time.
+        self.publish_pending(len(keys) - len(out))
+        return out
 
     def emit(self, request_id: str, result: Any) -> Dict[str, Any]:
         record = {
@@ -606,15 +681,28 @@ class Stream:
         return [task.status for task in targets]
 
     def report(self) -> Dict[str, Any]:
-        """Per-group summary for dashboards and logs."""
+        """Per-group summary for dashboards and logs.
+
+        **Every field here is a single key read or local, and that is a property
+        this call is required to keep** (asteer item 166). It is called from a
+        campaign driver's event loop, where a scan that does not return takes the
+        whole campaign's logging and reaping with it -- which is what happened in
+        job 25077309, from the ``pending`` sum this method used to compute.
+        ``tests/unit/test_stream_manager.py`` asserts the key-scan count is zero.
+        """
         out: Dict[str, Any] = {}
         for name, config in self._configs.items():
             tasks = self.tasks_for(name)
+            observed = [t.pending_observed_at for t in tasks]
             out[name] = {
                 "kind": config.kind.value,
                 "tasks": len(tasks),
                 "status": [t.status.name for t in tasks],
                 "pending": sum(t.pending for t in tasks),
+                # None until a replica has claimed at least once: a depth of 0 that
+                # nobody has measured is not the same claim as a measured 0.
+                "pending_observed_at": (max((o for o in observed if o is not None),
+                                            default=None)),
                 # The *published* version, read from shared state — authoritative
                 # and cross-process. A replica's own local_version lives in its
                 # task process and does not come back to the driver, so reading
