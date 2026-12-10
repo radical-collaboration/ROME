@@ -15,7 +15,10 @@ maintainers = [
     {name = "Andrew Park", email = "andrew.park2@rutgers.edu"},
 ]
 readme = "README.md"
-requires-python = ">=3.9"
+# >=3.11 as of 2026-12-09 (asteer backlog 170): `radical.asyncflow` and `rhapsody-py`
+# 0.8.0 both require >=3.11, so ">=3.9" was a floor this package could not honour with
+# the dependencies it declares. The Delta VE is 3.13.5 and the laptop 3.13.9.
+requires-python = ">=3.11"
 
 dependencies = [
     "numpy",
@@ -29,8 +32,26 @@ dependencies = [
     "trl",
     "datasets",
     "radical.asyncflow",
-    "rhapsody-py[radical_pilot]",
-    'rhapsody-py[dragon]; python_version >= "3.10" and python_version <= "3.12"',
+    # ONE unmarked `[dragon]`, as of 2026-12-09, and both halves of that are fixes.
+    #
+    # `[radical_pilot]` is GONE (asteer backlog 169): rhapsody 0.8.0 removes
+    # `RadicalExecutionBackend`, the extra, its entry point, its pytest marker and its
+    # docs, with no deprecation period -- and the declaration was already buying
+    # nothing on the 0.7.0 VE we run, where `get_backend("radical_pilot")` raises
+    # `AttributeError` even though `discover_backends()` lists the name and
+    # `radical.pilot` 1.103.2 is installed. So it has been non-functional for longer
+    # than the release that removes it. Its only consumer here is
+    # `examples/agnostic/dummy_loop.py:54`, which imports a backend rhapsody dropped
+    # in 0.5.0 and is broken for its own reasons.
+    #
+    # The MARKER is gone from `[dragon]` (asteer backlog 170): it read
+    # `python_version >= "3.10" and python_version <= "3.12"` while
+    # `delta_env_setup.sh` builds the VE under python/3.13.5, so the marker was FALSE
+    # there and the extra was never pulled through ROME at all. Nothing broke, because
+    # `campaign_manager` and `IMPRESS` both declare it unmarked and the VE holds
+    # `dragonhpc` 0.15.0 -- which is exactly why it went unnoticed: a stale constraint
+    # is load-bearing nowhere until the day ROME is installed alone.
+    "rhapsody-py[dragon]",
 ]
 
 [project.optional-dependencies]

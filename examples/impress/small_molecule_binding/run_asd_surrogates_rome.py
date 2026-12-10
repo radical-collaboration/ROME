@@ -267,7 +267,8 @@ def resource_policy(backend: Any, *, mode: str = "node") -> Tuple[Any, str]:
 
     Three reasons it comes back ``None``, and each is reported rather than inferred:
 
-    1. ``radical.asyncflow.policies`` does not exist -- the released 0.7.0 line.
+    1. ``radical.asyncflow.policies`` does not exist -- NO RELEASE carries it, 0.7.0 or
+       0.8.0.
     2. It exists but ``WorkflowEngine.create`` takes no ``policy``; passing it would be a
        ``TypeError`` several frames from the cause.
     3. The backend reports no topology, so there is no inventory to build a pool from.
@@ -282,9 +283,15 @@ def resource_policy(backend: Any, *, mode: str = "node") -> Tuple[Any, str]:
             NodeShape, Pool, ResourcePolicy,
         )
     except ImportError:
-        return None, ("radical.asyncflow has no `policies` module: the released 0.7.0 line "
-                      "carries no ready-queue policy. ResourcePolicy is on the unmerged "
-                      "feature/policy-resource branch; set ASYNCFLOW_REF to measure it")
+        # Measured on BOTH columns of an A/B, jobs 25086905 and 25087798 (asteer backlog
+        # 171): `policies` is present on the 0.7.0 feature branch and ABSENT on the 0.8.0
+        # release, so this branch is the permanent answer once the VE takes a release.
+        # That is the cost of the move and it was taken knowingly -- nothing in the five
+        # checkouts writes the `task["placement"]` key the branch exists for.
+        return None, ("radical.asyncflow has no `policies` module: NO RELEASE carries a "
+                      "ready-queue policy, 0.7.0 or 0.8.0. ResourcePolicy is on the "
+                      "unmerged feature/policy-resource branch, last moved 2026-11-14; "
+                      "set ASYNCFLOW_REF to that branch to measure it")
     import inspect  # noqa: PLC0415
 
     from radical.asyncflow import WorkflowEngine  # noqa: PLC0415
