@@ -74,16 +74,56 @@ same frame). **Why it never returned is NOT established** and nothing here claim
 it: this moves the count to the one process whose scan cannot race itself.
 """
 
+#: Seconds any ONE dictionary operation on a stream group may take before it raises.
+#:
+#: **Dragon's own default is `None`, which is unbounded** (`DDICT_DEFAULT_TIMEOUT`,
+#: `dragon/data/ddict/ddict.py:84`), and that is what this exists to stop shipping.
+#: There is no per-call and no settable timeout -- `DDict.timeout` is a read-only
+#: property -- so construction is the only place it can be done.
+DEFAULT_STREAM_DDICT_TIMEOUT_S = 30.0
+
 DEFAULT_STREAM_DDICT_KWARGS: Dict[str, Any] = {
     "managers_per_node": 1,
     "n_nodes": 1,
     "total_mem": 256 * 1024 ** 2,
+    "timeout": DEFAULT_STREAM_DDICT_TIMEOUT_S,
 }
 """Defaults for a stream group's DDict.
 
 Much smaller than the manager's, because a group only ever holds requests in
 flight and results not yet collected -- it does not accumulate. Override per
 group via :attr:`StreamConfig.ddict_kwargs`.
+
+**`timeout` IS BOUNDED, AND A STACK IS WHY** (asteer item 183, job 25166319,
+2026-12-10 -- the first stack captured in four jobs that ended in a dead window).
+Three threads were blocked inside this dictionary at the same moment, in three
+DIFFERENT kinds of operation:
+
+* a **scan** -- ``_keys`` <- ``Namespace.drain`` <- :meth:`Stream.get_outputs`, a
+  design task reading its answer;
+* a **write** -- ``_put`` <- ``Namespace.__setitem__`` <- :meth:`StreamTask.submit`,
+  another design task writing its request;
+* a **point get** -- ``_recv_dmsg_and_val`` <- ``Namespace.get`` <-
+  :meth:`StreamTask.pending_observed_at`, the depth diagnostic.
+
+So no call pattern is pathological and de-scanning fixes nothing: the dictionary
+had stopped serving. The design client sat **743 s** against its own 110 s wait,
+because that wait is checked BETWEEN polls while the poll itself was unbounded --
+see `SurrogateStreamClient.score` in the smb example. **Why it stops serving is
+still unattributed** (item 166 closed without attributing why ``_keys`` never
+returned); this bounds the symptom so the caller gets an exception it can report
+instead of a hang nothing can see.
+
+**The manager's dictionary is deliberately NOT bounded**
+(:data:`rome.manager.DEFAULT_DDICT_KWARGS`): it is a different allocation, none of
+the three blocked threads touched it, and a corpus is meant to grow. Item 166
+declined a blanket bound for that reason and was right to.
+
+**Keep it well under the caller's own wait.** A stream operation is a put or get on
+256 MiB holding only requests in flight; its normal latency is far under a second,
+while a caller's wait covers the whole round trip including the model computing. A
+bound above that wait leaves the caller's deadline unreachable, which is the defect
+this is here to close.
 """
 
 

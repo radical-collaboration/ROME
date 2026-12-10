@@ -445,3 +445,80 @@ def test_the_response_version_is_the_promoted_one_not_romes_published_count(swap
     response carries the promoted version. The gap between them is CON-6."""
     assert swap["before"] != swap["after"]
     assert {swap["before"], swap["after"]} == {0, 1}
+
+
+# ── A stream group's dictionary must be bounded (asteer item 183) ─────────────────────────────
+#
+# Job 25166319 captured the first stack of four jobs that ended in a dead window, and three
+# threads were blocked inside one stream dictionary at the same moment, in three DIFFERENT
+# operations: a scan (`_keys` under `Namespace.drain` under `Stream.get_outputs`), a write
+# (`_put` under `Namespace.__setitem__` under `StreamTask.submit`) and a point get
+# (`_recv_dmsg_and_val` under `Namespace.get` under `StreamTask.pending_observed_at`).
+#
+# So no call pattern is pathological and de-scanning fixes nothing -- the dictionary had
+# stopped serving, and Dragon's default timeout is `None`. These pin the bound, not the
+# behaviour: `allocate_store` ignores allocation kwargs off a Dragon runtime, so there is no
+# bounded dictionary to observe here. The behaviour's confirmation is the next recurrence.
+
+
+def test_a_stream_group_ships_a_bounded_dictionary():
+    """THE MUTATION THIS EXISTS FOR: back to `None` and a hang has nothing to stop it."""
+    from rome.stream import DEFAULT_STREAM_DDICT_KWARGS
+
+    timeout = DEFAULT_STREAM_DDICT_KWARGS.get("timeout")
+    assert timeout is not None, (
+        "a stream group's DDict is unbounded again. Dragon's own default is None, and with it "
+        "a blocked operation never returns -- item 183, where a design client sat 743 s "
+        "against its own 110 s wait because that wait is checked BETWEEN polls")
+    assert isinstance(timeout, (int, float)) and timeout > 0, timeout
+
+
+def test_the_bound_is_a_per_operation_bound_and_not_a_round_trip_bound():
+    """Sized against what it bounds: ONE put or get on a dictionary holding requests in
+    flight, whose normal latency is far under a second -- not the whole round trip, which
+    includes the model computing and is what a caller's own wait covers.
+
+    An upper bound rather than an exact value, because the number is a judgement; what must
+    not drift is its ORDER relative to a caller's wait.
+    """
+    from rome.stream import DEFAULT_STREAM_DDICT_TIMEOUT_S
+
+    assert 1.0 <= DEFAULT_STREAM_DDICT_TIMEOUT_S <= 60.0, (
+        f"{DEFAULT_STREAM_DDICT_TIMEOUT_S}s is not a per-operation bound. Above ~60 s it "
+        f"starts to approach the callers' round-trip waits, and a bound at or above a "
+        f"caller's wait leaves that caller's deadline unreachable -- which is the defect "
+        f"item 183's stack showed")
+
+
+def test_the_manager_dictionary_is_deliberately_left_unbounded():
+    """Item 166 declined a BLANKET bound and was right to.
+
+    None of the three blocked threads touched the manager's dictionary: it is a different
+    allocation and it holds a corpus, which is meant to grow. Bounding a corpus rebuild is
+    the breadth 166 refused, and this test is here so a later session does not "fix" the
+    asymmetry without reading why it exists.
+    """
+    from rome.manager import DEFAULT_DDICT_KWARGS
+
+    assert "timeout" not in DEFAULT_DDICT_KWARGS, (
+        "the manager's DDict has been bounded too. That is the blanket bound item 166 "
+        "declined -- re-read 166 and 183 before deciding it is right, and if it IS right, "
+        "say so there rather than only here")
+
+
+
+# NO TEST HERE THAT THE KWARG IS A REAL DRAGON PARAMETER, AND THE REASON IS THIS SUITE.
+# `tests/conftest.py` stubs `dragon` out deliberately -- "force the stubs even when dragon is
+# importable" -- so `DDict.__init__`'s signature in here belongs to a stub and says nothing
+# about the installed package. A test over it would pass or fail for the wrong reason.
+#
+# Verified by hand instead, 2026-12-10, against the installed 0.15.0 in ve/asd_campaign:
+#
+#     python -c "import inspect; from dragon.data.ddict import DDict; \
+#                p=inspect.signature(DDict.__init__).parameters; \
+#                print('timeout' in p, p['timeout'].default)"
+#     -> True None
+#
+# `timeout` is a real parameter and Dragon's own default is None. And `allocate_store` RAISES
+# on an unknown kwarg inside a Dragon runtime rather than degrading to a local dict, so a bad
+# name would be a loud failure on a node rather than a silent one.
