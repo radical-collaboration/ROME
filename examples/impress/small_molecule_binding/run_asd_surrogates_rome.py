@@ -287,11 +287,20 @@ def resource_policy(backend: Any, *, mode: str = "node") -> Tuple[Any, str]:
         # 171): `policies` is present on the 0.7.0 feature branch and ABSENT on the 0.8.0
         # release, so this branch is the permanent answer once the VE takes a release.
         # That is the cost of the move and it was taken knowingly -- nothing in the five
-        # checkouts writes the `task["placement"]` key the branch exists for.
+        # checkouts writes the `task["placement"]` key the branch exists for. The VE took
+        # the releases on 2026-12-09, so from then on this is the path production runs.
+        #
+        # Do NOT tell the reader to set ASYNCFLOW_REF to the branch NAME, which this
+        # message used to do: measured 2026-12-09, `feature/policy-resource` has moved to
+        # `2c5e61aa`, 45 commits past the `70d61e73` the A/B actually measured, so the
+        # branch name now installs something nobody here has run. The exact build is
+        # saved as a wheel instead.
         return None, ("radical.asyncflow has no `policies` module: NO RELEASE carries a "
                       "ready-queue policy, 0.7.0 or 0.8.0. ResourcePolicy is on the "
-                      "unmerged feature/policy-resource branch, last moved 2026-11-14; "
-                      "set ASYNCFLOW_REF to that branch to measure it")
+                      "unmerged feature/policy-resource branch. To measure it, install "
+                      "the exact commit the A/B used (70d61e73) -- the saved wheel at "
+                      "ve/asd_campaign.middleware-0.7.0/ is that build; the branch name "
+                      "has since moved on and is NOT it")
     import inspect  # noqa: PLC0415
 
     from radical.asyncflow import WorkflowEngine  # noqa: PLC0415
