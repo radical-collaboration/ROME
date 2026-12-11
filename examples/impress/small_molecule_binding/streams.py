@@ -239,6 +239,19 @@ class RomeSurrogateStream:
     takes *every* finished record in the group, so two tool threads scoring at once would
     otherwise eat each other's answers. One lock, one buffer, per bound model.
 
+    **THE LOCK DOES NOT COVER THE DRAIN, AND THAT IS A FIX RATHER THAN AN OPTIMISATION**
+    (asteer row 183, job `25169005`, 2026-12-10). It used to. The stack from that job holds nine
+    threads: **one** inside `ddict._keys` by way of `get_outputs`, holding this lock, and
+    **three** stopped at `with self._lock:` -- not in the dictionary at all. One stuck remote
+    call was starving every other design client, and because `score` checks its deadline
+    *between* polls while `_take` is what blocks, **its 110 s guard could not fire for any of
+    them**. The run lost **26.7 of 60 minutes** that way.
+
+    What the lock is actually for is the **buffer**, not the exclusion of concurrent drains: a
+    record taken by the wrong thread is parked where its owner finds it on the next poll. So the
+    drain happens outside and only the buffer is guarded, and `score`'s deadline becomes
+    reachable for a client whose peer is wedged.
+
     Blocking is correct here. impress-a runs tool bodies on a thread pool in the engine's own
     process, so a blocked `score` costs one worker and nothing else -- and the alternative, a
     default score on a slow stream, is what the whole client refuses to produce.
@@ -250,6 +263,26 @@ class RomeSurrogateStream:
     `asyncio.to_thread`, which is how this was found.
     """
 
+    #: How long one `_take` will wait for the buffer lock before giving up and polling again.
+    #:
+    #: **Short on purpose.** This guards a dict insert and a dict pop, nothing remote, so a wait
+    #: of any length means something is wrong rather than busy. Returning `None` here is not an
+    #: error: `score` simply polls again, and -- the point -- it reaches its own deadline check
+    #: between polls, which is what an unbounded `acquire` made impossible.
+    LOCK_TIMEOUT_S = 5.0
+
+    #: Consecutive failed drains before the client refuses instead of looping.
+    #:
+    #: **This is the diagnostic that settles an open question** (row 183). If the ddict's 30 s
+    #: bound fires and `score`'s `while True` simply re-enters, the result is a livelock that
+    #: looks exactly like a dictionary that never answers and **logs nothing, because nothing
+    #: counts retries**. Three consecutive failures at 30 s each is a minute and a half of a
+    #: dictionary refusing every call, which no healthy run produces -- and the refusal names
+    #: the count and the inner error, so the next dead window says which it was.
+    #:
+    #: **The counter resets on any success.** A slow scan under load is not a wedged dictionary.
+    MAX_CONSECUTIVE_DRAIN_FAILURES = 3
+
     def __init__(self, stream: Any, name: str, *, timeout: float = 30.0,
                  poll_interval: float = 0.02) -> None:
         self.stream = stream
@@ -258,6 +291,8 @@ class RomeSurrogateStream:
         self.poll_interval = float(poll_interval)
         self._lock = threading.Lock()
         self._buffer: Dict[str, Dict[str, Any]] = {}
+        #: Guarded by `_lock`; shared across threads because the dictionary is shared.
+        self._drain_failures = 0
 
     def score(self, request: SurrogateRequest) -> SurrogateResponse:
         request_id = self.stream.submit(to_mapping(request), stream=self.name,
@@ -276,11 +311,48 @@ class RomeSurrogateStream:
             time.sleep(self.poll_interval)
 
     def _take(self, request_id: str) -> Optional[Dict[str, Any]]:
-        with self._lock:
+        """This request's record if it has arrived, else `None`. **Never blocks on a peer.**
+
+        Three steps, and the middle one is deliberately outside the lock: look in the buffer,
+        drain the group, park what was drained and look again. See the class docstring for what
+        holding the lock across the drain cost.
+        """
+        # **Bounded, and this one may safely give up**: nothing has been consumed yet, so a
+        # miss costs a poll and nothing else -- and returning lets `score` reach the deadline
+        # check it makes between polls, which an unbounded acquire made unreachable.
+        if not self._lock.acquire(timeout=self.LOCK_TIMEOUT_S):
+            return None
+        try:
             found = self._buffer.pop(request_id, None)
-            if found is not None:
-                return found
-            for record in self.stream.get_outputs(stream=self.name, consume=True):
+        finally:
+            self._lock.release()
+        if found is not None:
+            return found
+
+        try:
+            records = self.stream.get_outputs(stream=self.name, consume=True)
+        except Exception as exc:  # noqa: BLE001 -- any failure is counted, none is swallowed
+            with self._lock:
+                self._drain_failures += 1
+                failures = self._drain_failures
+            if failures >= self.MAX_CONSECUTIVE_DRAIN_FAILURES:
+                raise RuntimeError(
+                    f"the {self.name!r} stream's dictionary refused {failures} consecutive "
+                    f"reads, the last with {type(exc).__name__}: {exc}. Reported rather than "
+                    "retried: a client that loops on a dictionary which has stopped serving "
+                    "holds its workflow to the wall and writes nothing anyone can read"
+                ) from exc
+            return None
+
+        # **Unbounded on purpose, and it is safe for a reason rather than by hope.** These
+        # records have been consumed from the group: they exist nowhere else, so a bounded
+        # acquire here would have to drop another thread's answer, and that request would then
+        # never be served and would burn its full 110 s. The critical section below contains no
+        # I/O -- after this episode the lock never covers a remote call -- so a holder cannot be
+        # slow for the reason that made this whole episode necessary.
+        with self._lock:
+            self._drain_failures = 0
+            for record in records:
                 self._buffer[str(record.get("request_id"))] = record
             return self._buffer.pop(request_id, None)
 

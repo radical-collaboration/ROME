@@ -522,3 +522,119 @@ def test_the_manager_dictionary_is_deliberately_left_unbounded():
 # `timeout` is a real parameter and Dragon's own default is None. And `allocate_store` RAISES
 # on an unknown kwarg inside a Dragon runtime rather than degrading to a local dict, so a bad
 # name would be a loud failure on a node rather than a silent one.
+
+
+# -- the lock, not the dictionary (asteer row 183, job 25169005, 2026-12-10) -------------
+
+
+class _WedgedDrainManager(_FakeStreamManager):
+    """A manager whose `get_outputs` blocks for one caller, exactly as job `25169005` showed.
+
+    That job's stack held one thread inside `ddict._keys` by way of `get_outputs` -- holding
+    `_take`'s lock -- and three stopped at `with self._lock:`, not in the dictionary at all.
+    This reproduces the shape with a barrier instead of a wedged Dragon dictionary.
+    """
+
+    def __init__(self, responder, wedge_for: str) -> None:
+        super().__init__(responder)
+        self.wedge_for = wedge_for
+        self.release = threading.Event()
+        self.wedged = threading.Event()
+
+    def get_outputs(self, stream=None, consume=True):
+        if threading.current_thread().name == self.wedge_for:
+            self.wedged.set()
+            self.release.wait(timeout=30.0)
+        return super().get_outputs(stream=stream, consume=consume)
+
+
+def test_one_wedged_drain_does_not_stop_another_client_scoring():
+    """**The regression test for row 183's second layer**, and it fails against the old code.
+
+    `_take` used to hold `self._lock` across `get_outputs`, so a single stuck remote call
+    starved every other design client -- and because `score` checks its deadline *between*
+    polls while `_take` was what blocked, their 110 s guard could not fire either. Job
+    `25169005` lost **26.7 of 60 minutes** that way.
+    """
+    manager = _WedgedDrainManager(_responder, wedge_for="wedged")
+    client = RomeSurrogateStream(manager, MODEL_B, timeout=10.0)
+    done: dict = {}
+
+    def wedged() -> None:
+        try:
+            done["wedged"] = client.score(_request(request_id="req-wedged"))
+        except Exception as exc:  # noqa: BLE001
+            done["wedged"] = exc
+
+    def healthy() -> None:
+        done["healthy"] = client.score(_request(request_id="req-healthy"))
+
+    first = threading.Thread(target=wedged, name="wedged")
+    first.start()
+    assert manager.wedged.wait(timeout=10.0), "the wedged drain never started"
+
+    second = threading.Thread(target=healthy, name="healthy")
+    second.start()
+    # **The whole point**: this must finish while the first thread is still stuck inside its
+    # drain. Against the pre-fix code it sits on `self._lock` until the wedge is released.
+    second.join(timeout=15.0)
+    assert not second.is_alive(), (
+        "a second client could not score while one drain was blocked -- the lock is covering "
+        "the remote call again")
+    assert done["healthy"].request_id == "req-healthy"
+
+    manager.release.set()
+    first.join(timeout=15.0)
+
+
+def test_a_dictionary_that_refuses_every_read_produces_a_named_refusal():
+    """**The diagnostic that settles row 183's open question**, and it is why a counter exists.
+
+    If the ddict's 30 s bound fires and `score`'s `while True` simply re-enters, the result is
+    a livelock indistinguishable from a dictionary that never answers -- and it **logs nothing,
+    because nothing counts retries**. After this, the client refuses by name and says how many
+    consecutive reads failed, so the next dead window says which of the two it was.
+    """
+    class _Refusing(_FakeStreamManager):
+        def __init__(self) -> None:
+            super().__init__(_responder)
+            self.calls = 0
+
+        def get_outputs(self, stream=None, consume=True):
+            self.calls += 1
+            raise TimeoutError("ddict operation exceeded 30.0s")
+
+    manager = _Refusing()
+    client = RomeSurrogateStream(manager, MODEL_B, timeout=30.0)
+    with pytest.raises(RuntimeError, match="consecutive reads"):
+        client.score(_request())
+    assert manager.calls == RomeSurrogateStream.MAX_CONSECUTIVE_DRAIN_FAILURES, (
+        "it must refuse at the threshold rather than loop to the client's deadline")
+
+
+def test_a_single_failed_read_is_not_a_refusal():
+    """**The counter resets on success**: a slow scan under load is not a wedged dictionary."""
+    class _FlakyOnce(_FakeStreamManager):
+        def __init__(self) -> None:
+            super().__init__(_responder)
+            self.failed = False
+
+        def get_outputs(self, stream=None, consume=True):
+            if not self.failed:
+                self.failed = True
+                raise TimeoutError("one slow scan")
+            return super().get_outputs(stream=stream, consume=consume)
+
+    client = RomeSurrogateStream(_FlakyOnce(), MODEL_B, timeout=10.0)
+    assert client.score(_request()).attribution == (MODEL_B, 2)
+
+
+def test_the_buffer_lock_is_bounded_well_under_the_clients_wait():
+    """The ordering that makes `score`'s deadline reachable: lock bound << client wait.
+
+    110 s is what the design client waits for a whole round trip; this guards a dict insert
+    and a dict pop. If the lock bound ever approached the client's wait, a held lock would
+    again be able to consume the whole deadline.
+    """
+    assert 0 < RomeSurrogateStream.LOCK_TIMEOUT_S <= 10.0
+    assert RomeSurrogateStream.LOCK_TIMEOUT_S * 4 < 110.0
