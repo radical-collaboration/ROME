@@ -53,6 +53,27 @@ def thread_handle(ddict: MutableMapping, serialized: Optional[str]) -> MutableMa
     is what this does, once per thread and cached. Attaching is cheap and the
     thread pool is bounded, so the cache stays small.
 
+    **THE CREATOR'S TIMEOUT IS CARRIED ACROSS, AND LEAVING IT OUT COST AN
+    ALLOCATION** (asteer rows 183 and the `_take` episode, job ``25174284``).
+    ``DDict.attach`` is ``attach(serialized_dict, *, timeout=None, trace=False)``
+    and that ``None`` is Dragon's own *unbounded*, so an attach that does not
+    pass one produces a handle that **waits forever no matter what the
+    dictionary was constructed with**. And this handle is the only one that any
+    operation uses: :attr:`Namespace._target` returns it, never the object
+    ``allocate_store`` built. The consequence, measured: ``stream.py`` shipped a
+    30 s per-operation bound, four design clients still sat inside
+    ``ddict._keys`` for twelve minutes passing ``timeout=None`` to
+    ``recv_bytes``, and the campaign lost **22.8 of 60 minutes** with no refusal
+    logged anywhere.
+
+    ``ddict.timeout`` is a **read-only property** on a Dragon ``DDict``, which is
+    why the bound can only be read off the creator and not set here.
+    ``getattr`` rather than attribute access so a mapping that serializes but
+    does not carry one still works; ``None`` then means *the creator did not
+    bound it*, which is Dragon's default and is **not** an assumption about what
+    the creator wanted -- the corpus dictionary is deliberately unbounded
+    (`rome.manager.DEFAULT_DDICT_KWARGS`, backlog 166) and must stay that way.
+
     ``serialized is None`` means the backing is a plain mapping (the unit-test
     and single-process case), which is returned unchanged.
     """
@@ -63,7 +84,7 @@ def thread_handle(ddict: MutableMapping, serialized: Optional[str]) -> MutableMa
         cache = _thread_local.handles = {}
     handle = cache.get(serialized)
     if handle is None:
-        handle = type(ddict).attach(serialized)
+        handle = type(ddict).attach(serialized, timeout=getattr(ddict, "timeout", None))
         cache[serialized] = handle
     return handle
 
