@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
@@ -32,6 +33,7 @@ from asteer.registry import ModelRegistry  # noqa: E402
 from examples.impress.small_molecule_binding.streams import (  # noqa: E402
     MODEL_B,
     RESIDENT_FROM,
+    SURROGATE_OUTPUT_TTL_S,
     RomeSurrogateStream,
     ServedModel,
     Unavailable,
@@ -249,24 +251,32 @@ def test_the_checkpoint_recorder_records_and_does_nothing_else():
 
 
 class _FakeStreamManager:
-    """`submit` and `get_outputs`, which is all `RomeSurrogateStream` uses."""
+    """`submit` and `pop_output`, which is all `RomeSurrogateStream` uses.
+
+    Answers land in one shared output map, as they do in ROME's `OUTPUT_NS`, so a client that
+    took more than its own key would take a peer's answer. **`get_outputs` refuses**: the client
+    must never scan the group (asteer rows 183, 198), and a test that let it would pass for the
+    wrong reason.
+    """
 
     def __init__(self, responder) -> None:
         self.responder = responder
-        self.pending: list = []
+        self.outputs: dict = {}
         self.lock = threading.Lock()
 
     def submit(self, payload, stream=None, request_id=None):
+        record = {"request_id": request_id, "result": self.responder(payload),
+                  "stream": stream, "model_version": 0}
         with self.lock:
-            self.pending.append((request_id, payload))
+            self.outputs[request_id] = record
         return request_id
 
-    def get_outputs(self, stream=None, consume=True):
+    def pop_output(self, request_id, stream=None):
         with self.lock:
-            batch, self.pending = self.pending, []
-        return [{"request_id": rid, "result": self.responder(payload), "stream": stream,
-                 "model_version": 0}
-                for rid, payload in batch]
+            return self.outputs.pop(request_id, None)
+
+    def get_outputs(self, stream=None, consume=True):
+        raise AssertionError("the design client scanned the group: get_outputs was called")
 
 
 def _responder(payload):
@@ -283,8 +293,8 @@ def test_the_client_decodes_one_response(tmp_path):
 
 
 def test_two_threads_scoring_at_once_each_get_their_own_answer():
-    """`get_outputs(consume=True)` drains the whole group, so without the buffer one caller
-    would eat the other's record and then time out waiting for it."""
+    """Every answer sits in one shared map. The old client drained it whole and needed a buffer
+    so one caller did not eat another's record; a pop by key takes only its own."""
     client = RomeSurrogateStream(_FakeStreamManager(_responder), MODEL_B, timeout=5.0)
     got: dict = {}
 
@@ -311,8 +321,8 @@ def test_an_error_payload_becomes_a_raise_and_never_a_number():
 
 def test_a_silent_stream_times_out_rather_than_defaulting():
     class _Silent(_FakeStreamManager):
-        def get_outputs(self, stream=None, consume=True):
-            return []
+        def pop_output(self, request_id, stream=None):
+            return None
 
     client = RomeSurrogateStream(_Silent(_responder), MODEL_B, timeout=0.2,
                                  poll_interval=0.02)
@@ -331,11 +341,31 @@ def test_impress_as_client_scores_against_this_stream_unchanged(tmp_path):
 
     client = RomeSurrogateStream(_FakeStreamManager(_responder), MODEL_B)
     with clients.bound_stream(clients.MODEL_B, client):
-        response = clients._ask(clients.MODEL_B, {"structure": "/tmp/d.pdb"}, None, "camp-1")
+        response = asyncio.run(
+            clients._ask(clients.MODEL_B, {"structure": "/tmp/d.pdb"}, None, "camp-1"))
     assert response.attribution == (MODEL_B, 2)
 
     payload = clients._payload("preorg_score", response, {"preorg_rmsd": 1.25}, "/tmp/d.pdb")
     assert payload["model_versions"] == {"preorg_rmsd": f"{MODEL_B}@v2"}
+
+
+def test_impress_as_ask_reaches_score_async_on_the_real_client(monkeypatch):
+    """**The production joint.** `_ask` must take the async path on the class the campaign
+    actually binds (`workflows.py` binds a `RomeSurrogateStream`), not only on a fixture. With
+    the synchronous `score` made to refuse, a successful `_ask` can only have come through
+    `score_async` -- and the fake manager refuses `get_outputs`, so no scan happened either."""
+    pytest.importorskip("impress_a", reason="impress-a is a sibling checkout")
+    from impress_a.tools import asteer_design_agents as clients
+
+    def refuse(self, request):
+        raise AssertionError("_ask used the synchronous score on RomeSurrogateStream")
+
+    monkeypatch.setattr(RomeSurrogateStream, "score", refuse)
+    client = RomeSurrogateStream(_FakeStreamManager(_responder), MODEL_B)
+    with clients.bound_stream(clients.MODEL_B, client):
+        response = asyncio.run(
+            clients._ask(clients.MODEL_B, {"structure": "/tmp/d.pdb"}, None, "camp-1"))
+    assert response.attribution == (MODEL_B, 2)
 
 
 def test_an_outage_reaches_impress_a_as_stream_unavailable(tmp_path):
@@ -348,7 +378,7 @@ def test_an_outage_reaches_impress_a_as_stream_unavailable(tmp_path):
     client = RomeSurrogateStream(_FakeStreamManager(refuse), MODEL_B)
     with clients.bound_stream(clients.MODEL_B, client):
         with pytest.raises(clients.StreamUnavailable):
-            clients._ask(clients.MODEL_B, {"structure": "/tmp/d.pdb"}, None, None)
+            asyncio.run(clients._ask(clients.MODEL_B, {"structure": "/tmp/d.pdb"}, None, None))
 
 
 # -- the swap, in place, against real ROME -----------------------------------
@@ -524,15 +554,15 @@ def test_the_manager_dictionary_is_deliberately_left_unbounded():
 # name would be a loud failure on a node rather than a silent one.
 
 
-# -- the lock, not the dictionary (asteer row 183, job 25169005, 2026-12-10) -------------
+# -- one wedged read does not stop another client (asteer row 183, job 25169005) -------------
 
 
-class _WedgedDrainManager(_FakeStreamManager):
-    """A manager whose `get_outputs` blocks for one caller, exactly as job `25169005` showed.
+class _WedgedPopManager(_FakeStreamManager):
+    """A manager whose read blocks for one caller.
 
-    That job's stack held one thread inside `ddict._keys` by way of `get_outputs` -- holding
-    `_take`'s lock -- and three stopped at `with self._lock:`, not in the dictionary at all.
-    This reproduces the shape with a barrier instead of a wedged Dragon dictionary.
+    Job `25169005`'s stack held one thread inside `ddict._keys` by way of the old drain, holding
+    the client's lock, and three stopped at that lock. The lock is gone with the drain; this
+    keeps the guarantee it was written for -- a stuck read costs its own caller only.
     """
 
     def __init__(self, responder, wedge_for: str) -> None:
@@ -541,22 +571,16 @@ class _WedgedDrainManager(_FakeStreamManager):
         self.release = threading.Event()
         self.wedged = threading.Event()
 
-    def get_outputs(self, stream=None, consume=True):
+    def pop_output(self, request_id, stream=None):
         if threading.current_thread().name == self.wedge_for:
             self.wedged.set()
             self.release.wait(timeout=30.0)
-        return super().get_outputs(stream=stream, consume=consume)
+        return super().pop_output(request_id, stream=stream)
 
 
-def test_one_wedged_drain_does_not_stop_another_client_scoring():
-    """**The regression test for row 183's second layer**, and it fails against the old code.
-
-    `_take` used to hold `self._lock` across `get_outputs`, so a single stuck remote call
-    starved every other design client -- and because `score` checks its deadline *between*
-    polls while `_take` was what blocked, their 110 s guard could not fire either. Job
-    `25169005` lost **26.7 of 60 minutes** that way.
-    """
-    manager = _WedgedDrainManager(_responder, wedge_for="wedged")
+def test_one_wedged_read_does_not_stop_another_client_scoring():
+    """**The regression test for row 183's second layer**, kept across the redesign."""
+    manager = _WedgedPopManager(_responder, wedge_for="wedged")
     client = RomeSurrogateStream(manager, MODEL_B, timeout=10.0)
     done: dict = {}
 
@@ -571,70 +595,135 @@ def test_one_wedged_drain_does_not_stop_another_client_scoring():
 
     first = threading.Thread(target=wedged, name="wedged")
     first.start()
-    assert manager.wedged.wait(timeout=10.0), "the wedged drain never started"
+    assert manager.wedged.wait(timeout=10.0), "the wedged read never started"
 
     second = threading.Thread(target=healthy, name="healthy")
     second.start()
-    # **The whole point**: this must finish while the first thread is still stuck inside its
-    # drain. Against the pre-fix code it sits on `self._lock` until the wedge is released.
     second.join(timeout=15.0)
-    assert not second.is_alive(), (
-        "a second client could not score while one drain was blocked -- the lock is covering "
-        "the remote call again")
+    assert not second.is_alive(), "a second client could not score while one read was blocked"
     assert done["healthy"].request_id == "req-healthy"
 
     manager.release.set()
     first.join(timeout=15.0)
+    assert done["wedged"].request_id == "req-wedged", "the wedged client's answer waited for it"
 
 
-def test_a_dictionary_that_refuses_every_read_produces_a_named_refusal():
-    """**The diagnostic that settles row 183's open question**, and it is why a counter exists.
-
-    If the ddict's 30 s bound fires and `score`'s `while True` simply re-enters, the result is
-    a livelock indistinguishable from a dictionary that never answers -- and it **logs nothing,
-    because nothing counts retries**. After this, the client refuses by name and says how many
-    consecutive reads failed, so the next dead window says which of the two it was.
-    """
+def test_a_dictionary_that_refuses_every_read_is_refused_by_name_at_the_deadline():
+    """**A failed read is counted, never looped on silently.** The client polls to its own
+    deadline and then refuses, saying how many reads failed and the last error -- so a
+    dictionary that has stopped serving is named rather than read as a slow model."""
     class _Refusing(_FakeStreamManager):
         def __init__(self) -> None:
             super().__init__(_responder)
             self.calls = 0
 
-        def get_outputs(self, stream=None, consume=True):
+        def pop_output(self, request_id, stream=None):
             self.calls += 1
             raise TimeoutError("ddict operation exceeded 30.0s")
 
     manager = _Refusing()
-    client = RomeSurrogateStream(manager, MODEL_B, timeout=30.0)
-    with pytest.raises(RuntimeError, match="consecutive reads"):
+    client = RomeSurrogateStream(manager, MODEL_B, timeout=0.3, poll_interval=0.02)
+    t0 = time.monotonic()
+    with pytest.raises(TimeoutError, match=r"read\(s\) of its answer failed, the last with "
+                                           r"TimeoutError: ddict operation exceeded"):
         client.score(_request())
-    assert manager.calls == RomeSurrogateStream.MAX_CONSECUTIVE_DRAIN_FAILURES, (
-        "it must refuse at the threshold rather than loop to the client's deadline")
+    assert time.monotonic() - t0 < 5.0, "the refusal must come at the deadline, not after"
+    assert manager.calls > 1, "one failed read is not a refusal; it polls on to the deadline"
 
 
 def test_a_single_failed_read_is_not_a_refusal():
-    """**The counter resets on success**: a slow scan under load is not a wedged dictionary."""
+    """A slow read under load is not a wedged dictionary."""
     class _FlakyOnce(_FakeStreamManager):
         def __init__(self) -> None:
             super().__init__(_responder)
             self.failed = False
 
-        def get_outputs(self, stream=None, consume=True):
+        def pop_output(self, request_id, stream=None):
             if not self.failed:
                 self.failed = True
-                raise TimeoutError("one slow scan")
-            return super().get_outputs(stream=stream, consume=consume)
+                raise TimeoutError("one slow read")
+            return super().pop_output(request_id, stream=stream)
 
     client = RomeSurrogateStream(_FlakyOnce(), MODEL_B, timeout=10.0)
     assert client.score(_request()).attribution == (MODEL_B, 2)
 
 
-def test_the_buffer_lock_is_bounded_well_under_the_clients_wait():
-    """The ordering that makes `score`'s deadline reachable: lock bound << client wait.
+# -- the async path (episode 2026-12-11-async-surrogate-score) --------------------------------
 
-    110 s is what the design client waits for a whole round trip; this guards a dict insert
-    and a dict pop. If the lock bound ever approached the client's wait, a held lock would
-    again be able to consume the whole deadline.
-    """
-    assert 0 < RomeSurrogateStream.LOCK_TIMEOUT_S <= 10.0
-    assert RomeSurrogateStream.LOCK_TIMEOUT_S * 4 < 110.0
+
+def test_concurrent_async_scorers_each_get_their_own_answer_and_never_scan():
+    """Six coroutines on one loop, one shared output map. Each pops its own key; the fake
+    refuses `get_outputs`, so this also proves the client never scans the group."""
+    client = RomeSurrogateStream(_FakeStreamManager(_responder), MODEL_B, timeout=5.0)
+
+    async def main():
+        return await asyncio.gather(*(client.score_async(_request(request_id=f"req-{n}"))
+                                      for n in range(6)))
+
+    got = asyncio.run(main())
+    assert [r.request_id for r in got] == [f"req-{n}" for n in range(6)]
+
+
+def test_an_async_scorer_against_a_silent_stream_refuses_in_bounded_wall_time():
+    class _Silent(_FakeStreamManager):
+        def pop_output(self, request_id, stream=None):
+            return None
+
+    client = RomeSurrogateStream(_Silent(_responder), MODEL_B, timeout=0.3, poll_interval=0.02)
+    t0 = time.monotonic()
+    with pytest.raises(TimeoutError, match="did not answer"):
+        asyncio.run(client.score_async(_request()))
+    assert time.monotonic() - t0 < 5.0
+
+
+def test_an_async_scorer_yields_its_loop_between_polls():
+    """`score_async` sleeps with `await`, so another coroutine on the adapter's loop runs while
+    it waits -- which a `time.sleep` would starve."""
+    class _Late(_FakeStreamManager):
+        def __init__(self) -> None:
+            super().__init__(_responder)
+            self.polls: list = []
+
+        def pop_output(self, request_id, stream=None):
+            self.polls.append(time.monotonic())
+            return super().pop_output(request_id, stream) if len(self.polls) > 5 else None
+
+    manager = _Late()
+    client = RomeSurrogateStream(manager, MODEL_B, timeout=5.0, poll_interval=0.02)
+    ticks = []
+
+    async def ticker():
+        for _ in range(3):
+            ticks.append(time.monotonic())
+            await asyncio.sleep(0.01)
+
+    async def main():
+        return await asyncio.gather(client.score_async(_request()), ticker())
+
+    response, _ = asyncio.run(main())
+    assert response.attribution == (MODEL_B, 2)
+    # Counting ticks is not enough: a blocked loop still runs all three, AFTER the score.
+    # (That weaker assertion let a `time.sleep` mutation pass.)
+    first, last = manager.polls[0], manager.polls[-1]
+    assert any(first < t < last for t in ticks), "no other coroutine ran while it waited"
+
+
+def test_an_answer_for_another_request_is_refused():
+    class _Crossed(_FakeStreamManager):
+        def pop_output(self, request_id, stream=None):
+            record = super().pop_output(request_id, stream)
+            if record is not None:
+                record = dict(record, result=dict(record["result"], request_id="someone-else"))
+            return record
+
+    client = RomeSurrogateStream(_Crossed(_responder), MODEL_B)
+    with pytest.raises(RuntimeError, match="answered for someone-else"):
+        client.score(_request())
+
+
+def test_the_surrogate_streams_reap_what_nobody_collected_well_after_the_clients_wait(tmp_path):
+    """A pop by key leaves an abandoned client's record behind, so the stream must reap; and the
+    reaper must never beat a slow-but-live client (110 s wait + 30 s per-operation bound)."""
+    config = preorg_stream(_build, registry_root=str(tmp_path))
+    assert config.output_ttl == SURROGATE_OUTPUT_TTL_S
+    assert SURROGATE_OUTPUT_TTL_S > 2 * (110.0 + 30.0)

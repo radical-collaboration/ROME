@@ -42,8 +42,8 @@ interface-targeting example takes the same restraint for the same reason.
 """
 from __future__ import annotations
 
+import asyncio
 import datetime
-import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
@@ -183,6 +183,14 @@ def _serve_one(served: Any, payload: Any) -> Dict[str, Any]:
                 "request_id": request.request_id}
 
 
+#: How long a surrogate stream keeps an answer nobody collected before its task pops it.
+#: The design client pops its own answer by key, so the record of a client that gave up would
+#: otherwise stay in the 256 MiB group dictionary for the campaign. **Well above the client's
+#: wait** (`stream_timeout_s`, 110 s in production) plus the 30 s per-operation bound, so a
+#: slow-but-live client always finds its answer; reaping is for the abandoned, not the late.
+SURROGATE_OUTPUT_TTL_S = 600.0
+
+
 def surrogate_stream(model_id: str, build: Build, *, registry_root: str,
                      **over: Any) -> "rome.StreamConfig":
     """One `StreamConfig` serving one surrogate from its promoted version.
@@ -207,6 +215,7 @@ def surrogate_stream(model_id: str, build: Build, *, registry_root: str,
         num_gpus=0,
         batch_size=8,
         poll_interval=0.05,
+        output_ttl=SURROGATE_OUTPUT_TTL_S,
     )
     config.update(over)
     return rome.StreamConfig(**config)
@@ -233,55 +242,46 @@ def affdelta_stream(build: Build, *, registry_root: str, **over: Any) -> "rome.S
 class RomeSurrogateStream:
     """impress-a's `SurrogateStream` protocol, over a running `rome.Stream`.
 
-    The protocol is one **synchronous** method, `score(request) -> SurrogateResponse`, and
-    ROME's per-request read (`Stream.get_output`) is a coroutine. So this polls the group's
-    synchronous drain instead and buffers what it did not ask for: `get_outputs(consume=True)`
-    takes *every* finished record in the group, so two tool threads scoring at once would
-    otherwise eat each other's answers. One lock, one buffer, per bound model.
+    **Each call pops ITS OWN answer by key and never scans the group** (asteer rows 183 and
+    198; episode `2026-12-11-async-surrogate-score`). `Stream.pop_output` is one point pop: no
+    `keys()`, no fan-out to every manager, no race with another client. That is the operation
+    job `25179321` showed still working -- Dragon's client logged 590 successful point gets, a
+    flat 6 a minute, straight through a 22-minute dead window in which the group scan
+    (`_keys` <- `drain` <- `get_outputs`) never returned. So this removes the scan from the
+    design client's path rather than explaining it, as row 166 did for `PENDING_NS`.
 
-    **THE LOCK DOES NOT COVER THE DRAIN, AND THAT IS A FIX RATHER THAN AN OPTIMISATION**
-    (asteer row 183, job `25169005`, 2026-12-10). It used to. The stack from that job holds nine
-    threads: **one** inside `ddict._keys` by way of `get_outputs`, holding this lock, and
-    **three** stopped at `with self._lock:` -- not in the dictionary at all. One stuck remote
-    call was starving every other design client, and because `score` checks its deadline
-    *between* polls while `_take` is what blocks, **its 110 s guard could not fire for any of
-    them**. The run lost **26.7 of 60 minutes** that way.
+    Two entry points, one wire:
 
-    What the lock is actually for is the **buffer**, not the exclusion of concurrent drains: a
-    record taken by the wrong thread is parked where its owner finds it on the next poll. So the
-    drain happens outside and only the buffer is guarded, and `score`'s deadline becomes
-    reachable for a client whose peer is wedged.
+    * `score_async` -- what impress-a's `_ask` awaits when a stream has it. It sleeps with
+      `await asyncio.sleep`, so the adapter's own event loop stays free between polls.
+    * `score` -- the synchronous protocol method, **kept** (an additive protocol, the user's
+      decision 2026-12-11). Same pop, `time.sleep` between polls. **Never call it on the loop
+      that drives the stream**: the stream task is a coroutine there, so a synchronous wait
+      blocks the thing it is waiting for (`tests/unit/test_rome_streams.py` reaches it through
+      `asyncio.to_thread`, which is how that was found).
 
-    Blocking is correct here. impress-a runs tool bodies on a thread pool in the engine's own
-    process, so a blocked `score` costs one worker and nothing else -- and the alternative, a
-    default score on a slow stream, is what the whole client refuses to produce.
+    **A failed pop is counted, never fatal on its own, and never looped on silently**: the
+    call keeps polling to its deadline, then raises `TimeoutError` naming how many reads failed
+    and the last error. The deadline is checked between pops, and each pop is bounded by the
+    stream dictionary's 30 s per-operation timeout (`rome.stream.DEFAULT_STREAM_DDICT_KWARGS`,
+    which reaches the per-thread handle since ROME `19b7d13`), so a refusal comes within
+    `timeout + 30 s` even if every pop hangs to its bound.
 
-    **Never call this on the event loop that drives the stream.** The stream task is a
-    coroutine on that loop, so a synchronous wait there blocks the very thing it is waiting
-    for and the only symptom is the timeout above. A thread pool is both what the deployment
-    uses and what a test has to use; `tests/unit/test_rome_streams.py` reaches it through
-    `asyncio.to_thread`, which is how this was found.
+    **What was deleted, and why it existed only for the drain.** `get_outputs(consume=True)`
+    takes *every* finished record in the group, so two threads scoring at once ate each
+    other's answers -- hence a buffer; the buffer needed a lock; the lock held across the drain
+    starved every peer behind one stuck scan (job `25169005`, 26.7 of 60 minutes); and a
+    consecutive-failure counter was added to tell a livelock from a wedge. `_take`, `_buffer`,
+    `_lock`, `LOCK_TIMEOUT_S` and `MAX_CONSECUTIVE_DRAIN_FAILURES` all went with the drain: a
+    point pop takes only its own key, so there is nothing to buffer and nothing to lock.
+
+    **What a point pop leaves behind** is the record of a client that gave up: a drain used to
+    sweep it, and a pop never touches another's key. The stream task reaps those by key past
+    `StreamConfig.output_ttl`, which `surrogate_stream` sets (`SURROGATE_OUTPUT_TTL_S`).
+
+    **It does not free a `local` pool thread.** An awaiting adapter still owns its thread for
+    its whole life (asteer row 198); this changes what that thread waits ON, not whether.
     """
-
-    #: How long one `_take` will wait for the buffer lock before giving up and polling again.
-    #:
-    #: **Short on purpose.** This guards a dict insert and a dict pop, nothing remote, so a wait
-    #: of any length means something is wrong rather than busy. Returning `None` here is not an
-    #: error: `score` simply polls again, and -- the point -- it reaches its own deadline check
-    #: between polls, which is what an unbounded `acquire` made impossible.
-    LOCK_TIMEOUT_S = 5.0
-
-    #: Consecutive failed drains before the client refuses instead of looping.
-    #:
-    #: **This is the diagnostic that settles an open question** (row 183). If the ddict's 30 s
-    #: bound fires and `score`'s `while True` simply re-enters, the result is a livelock that
-    #: looks exactly like a dictionary that never answers and **logs nothing, because nothing
-    #: counts retries**. Three consecutive failures at 30 s each is a minute and a half of a
-    #: dictionary refusing every call, which no healthy run produces -- and the refusal names
-    #: the count and the inner error, so the next dead window says which it was.
-    #:
-    #: **The counter resets on any success.** A slow scan under load is not a wedged dictionary.
-    MAX_CONSECUTIVE_DRAIN_FAILURES = 3
 
     def __init__(self, stream: Any, name: str, *, timeout: float = 30.0,
                  poll_interval: float = 0.02) -> None:
@@ -289,72 +289,54 @@ class RomeSurrogateStream:
         self.name = name
         self.timeout = float(timeout)
         self.poll_interval = float(poll_interval)
-        self._lock = threading.Lock()
-        self._buffer: Dict[str, Dict[str, Any]] = {}
-        #: Guarded by `_lock`; shared across threads because the dictionary is shared.
-        self._drain_failures = 0
 
     def score(self, request: SurrogateRequest) -> SurrogateResponse:
-        request_id = self.stream.submit(to_mapping(request), stream=self.name,
-                                        request_id=request.request_id)
+        request_id = self._submit(request)
         deadline = time.monotonic() + self.timeout
+        misses: List[Any] = [0, None]
         while True:
-            record = self._take(request_id)
+            record = self._attempt(request_id, misses)
             if record is not None:
                 return self._decode(record, request)
             if time.monotonic() >= deadline:
-                raise TimeoutError(
-                    f"the {self.name!r} stream did not answer {request_id} within "
-                    f"{self.timeout}s. The client turns this into StreamUnavailable rather "
-                    "than a default score, which is the point"
-                )
+                raise self._expired(request_id, misses)
             time.sleep(self.poll_interval)
 
-    def _take(self, request_id: str) -> Optional[Dict[str, Any]]:
-        """This request's record if it has arrived, else `None`. **Never blocks on a peer.**
+    async def score_async(self, request: SurrogateRequest) -> SurrogateResponse:
+        request_id = self._submit(request)
+        deadline = time.monotonic() + self.timeout
+        misses: List[Any] = [0, None]
+        while True:
+            record = self._attempt(request_id, misses)
+            if record is not None:
+                return self._decode(record, request)
+            if time.monotonic() >= deadline:
+                raise self._expired(request_id, misses)
+            await asyncio.sleep(self.poll_interval)
 
-        Three steps, and the middle one is deliberately outside the lock: look in the buffer,
-        drain the group, park what was drained and look again. See the class docstring for what
-        holding the lock across the drain cost.
-        """
-        # **Bounded, and this one may safely give up**: nothing has been consumed yet, so a
-        # miss costs a poll and nothing else -- and returning lets `score` reach the deadline
-        # check it makes between polls, which an unbounded acquire made unreachable.
-        if not self._lock.acquire(timeout=self.LOCK_TIMEOUT_S):
-            return None
-        try:
-            found = self._buffer.pop(request_id, None)
-        finally:
-            self._lock.release()
-        if found is not None:
-            return found
+    def _submit(self, request: SurrogateRequest) -> str:
+        return self.stream.submit(to_mapping(request), stream=self.name,
+                                  request_id=request.request_id)
 
+    def _attempt(self, request_id: str, misses: List[Any]) -> Optional[Dict[str, Any]]:
+        """This request's record if it has arrived, else `None`. One point pop."""
         try:
-            records = self.stream.get_outputs(stream=self.name, consume=True)
-        except Exception as exc:  # noqa: BLE001 -- any failure is counted, none is swallowed
-            with self._lock:
-                self._drain_failures += 1
-                failures = self._drain_failures
-            if failures >= self.MAX_CONSECUTIVE_DRAIN_FAILURES:
-                raise RuntimeError(
-                    f"the {self.name!r} stream's dictionary refused {failures} consecutive "
-                    f"reads, the last with {type(exc).__name__}: {exc}. Reported rather than "
-                    "retried: a client that loops on a dictionary which has stopped serving "
-                    "holds its workflow to the wall and writes nothing anyone can read"
-                ) from exc
+            return self.stream.pop_output(request_id, stream=self.name)
+        except Exception as exc:  # noqa: BLE001 -- counted and named at the deadline
+            misses[0] += 1
+            misses[1] = exc
             return None
 
-        # **Unbounded on purpose, and it is safe for a reason rather than by hope.** These
-        # records have been consumed from the group: they exist nowhere else, so a bounded
-        # acquire here would have to drop another thread's answer, and that request would then
-        # never be served and would burn its full 110 s. The critical section below contains no
-        # I/O -- after this episode the lock never covers a remote call -- so a holder cannot be
-        # slow for the reason that made this whole episode necessary.
-        with self._lock:
-            self._drain_failures = 0
-            for record in records:
-                self._buffer[str(record.get("request_id"))] = record
-            return self._buffer.pop(request_id, None)
+    def _expired(self, request_id: str, misses: List[Any]) -> TimeoutError:
+        why = ""
+        if misses[0]:
+            why = (f"; {misses[0]} read(s) of its answer failed, the last with "
+                   f"{type(misses[1]).__name__}: {misses[1]}")
+        return TimeoutError(
+            f"the {self.name!r} stream did not answer {request_id} within {self.timeout}s{why}. "
+            "The client turns this into StreamUnavailable rather than a default score, which "
+            "is the point"
+        )
 
     @staticmethod
     def _decode(record: Dict[str, Any], request: SurrogateRequest) -> SurrogateResponse:
@@ -369,7 +351,13 @@ class RomeSurrogateStream:
                 f"the {request.model_id!r} stream returned {type(result).__name__}, not a "
                 "SurrogateResponse mapping: both ends must import asteer.contracts.surrogate"
             )
-        return from_mapping(SurrogateResponse, result)
+        response = from_mapping(SurrogateResponse, result)
+        if response.request_id != request.request_id:
+            # A pop by key cannot hand one client another's record; checked anyway, because a
+            # score attributed to the wrong design is indistinguishable from a right one.
+            raise RuntimeError(f"asked {request.request_id} and was answered for "
+                               f"{response.request_id}")
+        return response
 
 
 # -- the checkpoint hook, which does nothing on purpose ----------------------
