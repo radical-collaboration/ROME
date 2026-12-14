@@ -29,6 +29,7 @@ import asyncio
 import inspect
 import json
 import os
+import queue as _stdqueue
 import socket
 import sys
 import threading
@@ -40,7 +41,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from rome._substrate import DDict, Event, allocate_store
+from rome._substrate import (DDict, Event, allocate_queue, allocate_store, queue_depth,
+                              queue_handle)
 
 from rome._logging import get_logger
 from rome.utils import (
@@ -55,7 +57,27 @@ from rome.utils import (
 log = get_logger(__name__)
 
 REQUEST_NS = "req"
-"""Sub-namespace holding one key per pending request, inside a group's DDict."""
+"""**Retired for requests, 2026-12-14** (asteer row 183, episode
+``2026-12-14-stream-request-queue``): requests now travel on each replica's own queue,
+:data:`REQUEST_QUEUE_MAXSIZE`. Kept as a name so nothing else silently reuses the prefix."""
+
+REQUEST_QUEUE_MAXSIZE = 256
+"""Capacity of each replica's request queue.
+
+**Sized from what has been observed, with room**: at most ``LOCAL_WORKERS = 4`` scoring
+adapters run at once campaign-wide (asteer row 198), so at most four requests are in flight
+from live clients, and the most ever left behind by refused clients in one hour is 15 (job
+``25255249``, whose server stopped claiming at 29.4 min). 256 is 64x the first and 17x the
+second. Dragon's own default is 100."""
+
+REQUEST_PUT_TIMEOUT_S = 10.0
+"""How long :meth:`StreamTask.submit` waits for room before refusing. A full queue means the
+server is not claiming, and a client that waited longer would only spend more of its 110 s
+budget learning the same thing."""
+
+
+class StreamQueueFull(RuntimeError):
+    """A replica's request queue had no room within :data:`REQUEST_PUT_TIMEOUT_S`."""
 OUTPUT_NS = "out"
 """Sub-namespace holding one key per finished result."""
 STATUS_NS = "status"
@@ -352,7 +374,11 @@ class StreamTask:
         self.stop_event = Event()
         self.local_version = 0
         self.model_path: Optional[str] = config.model_path
-        self._requests = ddict.namespace(REQUEST_NS, index)
+        #: This replica's request queue (asteer row 183): created HERE, in the driver, so it
+        #: exists before the task body is pickled into its process, where it arrives as a
+        #: Dragon ``Queue``'s own picklable state. Outputs stay in the dictionary, by key.
+        self._request_q = allocate_queue(REQUEST_QUEUE_MAXSIZE)
+        self._request_q_closed = False
         self._outputs = ddict.namespace(OUTPUT_NS)
         self._status_key = f"{STATUS_NS}|{index}"
         self._pending_key = f"{PENDING_NS}|{index}"
@@ -451,38 +477,60 @@ class StreamTask:
                                          "at": time.time()}
 
     def submit(self, request_id: str, payload: Any) -> None:
-        self._requests[request_id] = payload
+        """Put one request on this replica's queue, or refuse within the put timeout.
+
+        A full queue raises :class:`StreamQueueFull` naming the stream and replica rather than
+        waiting: it means the server is not claiming, and the scoring client turns any
+        transport failure into ``StreamUnavailable``.
+        """
+        try:
+            queue_handle(self._request_q).put((request_id, payload),
+                                              timeout=REQUEST_PUT_TIMEOUT_S)
+        except _stdqueue.Full:
+            raise StreamQueueFull(
+                f"stream {self.config.name!r}[{self.index}] request queue is full "
+                f"({REQUEST_QUEUE_MAXSIZE}) after {REQUEST_PUT_TIMEOUT_S:.0f}s: the server "
+                f"is not claiming"
+            ) from None
 
     def claim(self, limit: Optional[int] = None) -> List[Tuple[str, Any]]:
-        """Pop pending requests for this task, and publish what was left behind.
+        """Take up to ``limit`` requests off this replica's queue, and publish what is left.
 
-        Popping is what makes a request owned: each key is removed by exactly
-        one claimer, so replicas never double-process a request.
+        **No scan, by construction** (asteer row 183, episode
+        ``2026-12-14-stream-request-queue``). This used to list every key of a request
+        namespace and pop each -- and job ``25255249``'s heartbeat caught that ``keys()``
+        not returning for **1850.9 s**, inside Dragon's ``ddict._keys``, while point
+        operations kept working. A queue's ``get`` is exclusive, so a request is still owned
+        by exactly one claimer, and ``get_nowait`` never blocks: an empty queue ends the
+        claim and the loop sleeps its ``poll_interval`` as before.
 
-        **The key list is spelled out here rather than delegated to**
-        ``Namespace.drain`` **so the count it already costs is observable.** This
-        task is the popper, so this is the one scan of ``_requests`` that cannot
-        race another client -- which makes it the only place entitled to say how
-        deep the queue is (:data:`PENDING_NS`, asteer item 166). Nothing extra is
-        read: ``drain`` lists the same keys and throws the length away.
-
-        ``drain`` itself is deliberately left alone; other callers use it and this
-        is not a refactor.
+        The depth published afterwards is the queue's own count, which Dragon documents as
+        approximate; it keeps its timestamp (:data:`PENDING_NS`, asteer item 166).
         """
         limit = limit or self.config.batch_size
-        keys = self._requests.keys()
+        q = queue_handle(self._request_q)
         out: List[Tuple[str, Any]] = []
-        for key in keys:
-            if len(out) >= limit:
+        while len(out) < limit:
+            try:
+                request_id, payload = q.get_nowait()
+            except _stdqueue.Empty:
                 break
-            value = self._requests.pop(key, _MISSING)
-            if value is not _MISSING:
-                out.append((key, value))
-        # What this task SAW remaining, not what the queue holds now -- another
-        # client may submit between the scan and this write, which is exactly why
-        # the figure is stamped with its own time.
-        self.publish_pending(len(keys) - len(out))
+            out.append((request_id, payload))
+        self.publish_pending(queue_depth(q))
         return out
+
+    def close_request_queue(self) -> None:
+        """Destroy this replica's request queue, if the substrate has a destroy. Idempotent."""
+        if self._request_q_closed:
+            return
+        self._request_q_closed = True
+        destroy = getattr(self._request_q, "destroy", None)
+        if destroy is None:
+            return
+        try:
+            destroy()
+        except Exception:  # noqa: BLE001 - teardown must not mask a real error
+            traceback.print_exc()
 
     def emit(self, request_id: str, result: Any) -> Dict[str, Any]:
         record = {
@@ -867,6 +915,10 @@ class Stream:
         Separate from :meth:`stop` so a workflow can collect what the streams
         drained on the way down before their storage goes away. Idempotent.
         """
+        # Request queues first, and every group's: a queue is always this manager's, even
+        # when the group's dictionary was supplied by the workflow.
+        for task in (self.stream_tasks if stream is None else self.tasks_for(stream)):
+            task.close_request_queue()
         for name in (list(self._owned) if stream is None else [stream]):
             self._release_group(name)
 
