@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import os
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
@@ -190,6 +191,12 @@ def _serve_one(served: Any, payload: Any) -> Dict[str, Any]:
 #: slow-but-live client always finds its answer; reaping is for the abandoned, not the late.
 SURROGATE_OUTPUT_TTL_S = 600.0
 
+#: The environment variable naming the prefix each surrogate stream's heartbeat file is written
+#: under (`rome.StreamHeartbeat`, asteer Q3b). `delta_sbatch.sh` exports it beside the pool's
+#: state file. **Read HERE, in the driver**, and carried to the stream's process inside the
+#: pickled `StreamConfig` -- nothing shows a Dragon-spawned process inherits the variable.
+STREAM_STATE_ENV = "ASD_STREAM_STATE"
+
 
 def surrogate_stream(model_id: str, build: Build, *, registry_root: str,
                      **over: Any) -> "rome.StreamConfig":
@@ -216,6 +223,7 @@ def surrogate_stream(model_id: str, build: Build, *, registry_root: str,
         batch_size=8,
         poll_interval=0.05,
         output_ttl=SURROGATE_OUTPUT_TTL_S,
+        state_path=os.environ.get(STREAM_STATE_ENV) or None,
     )
     config.update(over)
     return rome.StreamConfig(**config)
