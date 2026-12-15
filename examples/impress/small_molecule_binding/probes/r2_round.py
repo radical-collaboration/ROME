@@ -143,11 +143,44 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"  {prop_id:32} v{versions[-1]}  trained_on={pm.get('trained_on')!r:16}"
               f" logo_r2={pm.get('logo_r2'):8.4f}  {d.outcome.name:10} {d.rule or ''}")
 
+    # R2b commit 2 (H4): the merge, done exactly as `PreorgScoreAgent` does it, and the
+    # proof that moving the risk did not change it.
+    print()
+    print("R2b H4: serving per property, and merging")
+    from asteer.risk import RISK_KEY_PREFIX, combine_risk  # noqa: PLC0415
+
+    z, z_sigma, merged, attribution = {}, {}, {}, {}
+    for prop in SERVED_PROPERTIES:
+        prop_id = f"{job['model_id']}.{prop}"
+        vn = per_property[prop_id]["version"]
+        vdir = os.path.join(job["registry_root"], prop_id, f"v{vn}")
+        pv, ps = preorg_predictor(vdir)({"embedding": job["examples"][0]["x"]})
+        for key in pv:
+            if key.startswith(RISK_KEY_PREFIX):
+                z[key[len(RISK_KEY_PREFIX):]] = pv[key]
+                if key in ps:
+                    z_sigma[key[len(RISK_KEY_PREFIX):]] = ps[key]
+            else:
+                merged[key] = pv[key]
+                attribution[key] = f"{prop_id}@v{vn}"
+        print(f"  {prop_id:32} serves {sorted(pv)}")
+    risk, risk_sigma = combine_risk(z, z_sigma)
+    one_bundle = values.get(DERIVED_PROPERTY)
+    print(f"  merged metrics            : {sorted(merged)}")
+    print(f"  attribution               : {attribution}")
+    print(f"  risk at the merge         : {risk:.6f}  sd {risk_sigma:.6f}")
+    print(f"  risk from the ONE bundle  : {one_bundle}")
+    print(f"  identical                 : "
+          f"{one_bundle is not None and abs(risk - one_bundle) < 1e-9}")
+
     with open(os.path.join(args.out, "r2_round.json"), "w") as fh:
         json.dump({"metrics": metrics, "manifest": manifest,
                    "served": values, "sigmas": sigmas,
                    "missing": missing, "unexpected": extra,
                    "per_property_versions": per_property,
+                   "merge": {"metrics": merged, "attribution": attribution,
+                             "risk": risk, "risk_sigma": risk_sigma,
+                             "risk_from_one_bundle": one_bundle},
                    "rows_by_property": by_prop}, fh, indent=2)
     print()
     print(f"wrote {os.path.join(args.out, 'r2_round.json')}")

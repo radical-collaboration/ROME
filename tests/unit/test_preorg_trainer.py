@@ -776,8 +776,15 @@ def test_the_served_keys_come_from_the_weights_and_not_from_a_module_constant(tm
     from examples.impress.small_molecule_binding.preorg_train_wrapper import (
         RISK_BASIS_METRIC)
 
-    assert sorted(values) == sorted(
+    from asteer.risk import RISK_KEY_PREFIX  # noqa: PLC0415
+
+    scored = {k: v for k, v in values.items() if not k.startswith(RISK_KEY_PREFIX)}
+    assert sorted(scored) == sorted(
         preorg.DEFAULT_PROPERTIES + (preorg.DERIVED_PROPERTY, RISK_BASIS_METRIC))
+    # **And the z-scores beside them** (R2b commit 2): a version serves the standardised form
+    # of each property it holds, because a merge point cannot standardise what it did not fit.
+    assert sorted(k for k in values if k.startswith(RISK_KEY_PREFIX)) == sorted(
+        f"{RISK_KEY_PREFIX}{p}" for p in preorg.DEFAULT_PROPERTIES)
     # **The count is the one served value with no sigma, and that is deliberate.** It is an
     # exact property of the version, not an estimate, and `PreorgScoreAgent._metrics` reads
     # the sigma map only for `preorg_rmsd`, so a fabricated 0.0 would buy nothing and claim
@@ -811,7 +818,12 @@ def test_a_version_missing_a_served_property_is_refused_by_name(tmp_path):
         preorg_predictor(version_dir)
     message = str(caught.value)
     assert "preorg_rmsd" in message and "ligand_rmsf" in message
-    assert "metrics_reported" in message
+    # **The refusal MOVED in R2b commit 2 and this is the new one.** A version holding fewer
+    # than every served property is now legitimate -- that is the whole point of the split --
+    # so what is refused here is a version holding a property Model B does not serve at all,
+    # which is the one error no merge can detect. `rotamer_entropy` is exactly that case since
+    # R2: still measured, never served.
+    assert "rotamer_entropy" in message
 
 
 def test_a_version_fitted_with_another_featuriser_is_refused_by_name(tmp_path):
@@ -1109,7 +1121,7 @@ def test_a_prior_is_published_unpromoted_and_names_neither_featuriser_nor_target
     `pocket-geom-1` over nine columns it ignores.
     """
     from examples.impress.small_molecule_binding.preorg_train_wrapper import (
-        PRIOR_NAME, PRIOR_VALUES, write_prior)
+        PRIOR_NAME, PRIOR_VALUES, SERVED_PROPERTIES, write_prior)
 
     root = str(tmp_path / "registry")
     assert write_prior(root, "pocket_preorg") == 0, "an empty registry puts the prior at v0"
@@ -1122,9 +1134,16 @@ def test_a_prior_is_published_unpromoted_and_names_neither_featuriser_nor_target
     assert registry.promoted("pocket_preorg") is None
     assert "Retired by" in manifest.notes, "the exit condition rides on the version itself"
 
+    from asteer.risk import RISK_KEY_PREFIX, z_key  # noqa: PLC0415
+
     written = json.loads(
         (Path(registry.version_dir("pocket_preorg", 0)) / PRIOR_NAME).read_text())
-    assert written == PRIOR_VALUES, "the constants live in the registry, not only in the code"
+    constants = {k: v for k, v in written.items() if not k.startswith(RISK_KEY_PREFIX)}
+    assert constants == PRIOR_VALUES, "the constants live in the registry, not only in the code"
+    # **The z-scores are written too** (R2b commit 2), and they are zero by construction: a
+    # prior IS the corpus mean. They are on disk rather than derived at serve time for the
+    # same reason the constants are -- the registry records what was served.
+    assert all(written[z_key(p)] == 0.0 for p in SERVED_PROPERTIES)
 
 
 def test_a_prior_leaves_the_first_fitted_version_at_v1(tmp_path):
@@ -1161,11 +1180,20 @@ def test_the_prior_serves_four_values_and_no_sigma_without_importing_torch(tmp_p
 
     predict = preorg_predictor(str(registry.version_dir("pocket_preorg", 0)), manifest)
     values, sigmas = predict({"structure": "/does/not/exist.pdb", "pocket_selection": ""})
-    assert values == PRIOR_VALUES
-    assert set(values) == {*SERVED_PROPERTIES, DERIVED_PROPERTY, RISK_BASIS_METRIC}
+    from asteer.risk import RISK_KEY_PREFIX  # noqa: PLC0415
+
+    scored = {k: v for k, v in values.items() if not k.startswith(RISK_KEY_PREFIX)}
+    assert scored == PRIOR_VALUES
+    assert set(scored) == {*SERVED_PROPERTIES, DERIVED_PROPERTY, RISK_BASIS_METRIC}
+    # **A prior's z is zero for every property it carries** (R2b commit 2), because a prior IS
+    # the corpus mean. That is what lets it take part in the merge beside a promoted version
+    # without the client having to know which kind of version answered.
+    assert all(values[f"{RISK_KEY_PREFIX}{p}"] == 0.0 for p in SERVED_PROPERTIES)
     assert sigmas == {}, "a prior reports no sigma; an empty mapping is how that reaches CON-5"
     # A flat prior reads no features, so an unreadable structure is not an error.
-    assert predict({"structure": "/also/missing.pdb"})[0] == PRIOR_VALUES
+    again = predict({"structure": "/also/missing.pdb"})[0]
+    assert {k: v for k, v in again.items()
+            if not k.startswith(RISK_KEY_PREFIX)} == PRIOR_VALUES
 
     script = (
         "import sys, json\n"
@@ -1458,3 +1486,110 @@ def test_rotamer_entropys_label_survives_the_split_too(tmp_path):
         assert FEATURISER_FOR_MODEL[f"pocket_preorg.{prop}"] == "pocket-geom-1", (
             "the split is about what may be PROMOTED, never about what a vector means"
         )
+
+
+# -- R2b commit 2: serve per property (2026-12-15) ----------------------------
+
+
+def test_a_per_property_version_carries_its_own_weights(tmp_path):
+    """**The defect commit 1 shipped, and H1 did not catch because it read only `trained_on`.**
+
+    Commit 1 published per-property manifests saying `weights=ensemble.pt` over directories
+    holding nothing but a manifest -- exactly the integrity failure `Bundle`'s docstring warns
+    about: a version looking complete and serving nothing.
+    """
+    pytest.importorskip("torch.nn", reason="the real torch; conftest stubs the bare name")
+    from examples.impress.small_molecule_binding.preorg import DEFAULT_PROPERTIES
+
+    job, _ = _fitted_version(tmp_path)
+    for prop in DEFAULT_PROPERTIES:
+        version_dir = os.path.join(job["registry_root"], f"pocket_preorg.{prop}", "v0")
+        assert os.path.exists(os.path.join(version_dir, "ensemble.pt")), (
+            f"{prop}'s version claims weights it does not have"
+        )
+
+
+def test_a_per_property_version_serves_its_property_and_its_z(tmp_path):
+    """**The wire format the merge point needs** (R2b commit 2).
+
+    A client cannot standardise a prediction it did not fit -- the centre and spread are facts
+    about the version -- so the version serves `z:<property>` and `combine_risk` only combines.
+    A single-property version derives NO risk, because a sigmoid over one of two quantities is
+    a different number wearing the name, which is what `Bundle.risk` has always refused.
+    """
+    pytest.importorskip("torch.nn", reason="the real torch; conftest stubs the bare name")
+    from asteer.risk import DERIVED_PROPERTY, z_key
+    from examples.impress.small_molecule_binding.preorg_train_wrapper import preorg_predictor
+
+    job, _ = _fitted_version(tmp_path)
+    version_dir = os.path.join(job["registry_root"], "pocket_preorg.ligand_rmsf", "v0")
+    values, sigmas = preorg_predictor(version_dir)({"embedding": _seeded()})
+
+    assert set(values) == {"ligand_rmsf", z_key("ligand_rmsf")}
+    assert DERIVED_PROPERTY not in values, (
+        "a version holding one of two quantities must not name its sigmoid the risk"
+    )
+    assert z_key("ligand_rmsf") in sigmas, "the merge propagates the risk's sigma from these"
+
+
+def test_the_merge_reproduces_what_one_bundle_would_have_computed(tmp_path):
+    """**The split must not change the number**, only where it is computed.
+
+    This is the whole claim of commit 2: `induced_fit_risk` moves from inside one version to
+    the point where the promoted versions meet, and it is the same judgement. A merged pair of
+    per-property versions is compared against the merged bundle fitted on the same corpus.
+    """
+    pytest.importorskip("torch.nn", reason="the real torch; conftest stubs the bare name")
+    from asteer.risk import RISK_KEY_PREFIX, combine_risk
+    from examples.impress.small_molecule_binding.preorg import DEFAULT_PROPERTIES
+    from examples.impress.small_molecule_binding.preorg_train_wrapper import (
+        DERIVED_PROPERTY, preorg_predictor)
+
+    job, merged_dir = _fitted_version(tmp_path)
+    row = {"embedding": _seeded()}
+    merged, _merged_sigmas = preorg_predictor(merged_dir)(row)
+
+    z, z_sigma = {}, {}
+    for prop in DEFAULT_PROPERTIES:
+        values, sigmas = preorg_predictor(
+            os.path.join(job["registry_root"], f"pocket_preorg.{prop}", "v0"))(row)
+        for key in values:
+            if key.startswith(RISK_KEY_PREFIX):
+                z[key[len(RISK_KEY_PREFIX):]] = values[key]
+                z_sigma[key[len(RISK_KEY_PREFIX):]] = sigmas[key]
+
+    value, _sigma = combine_risk(z, z_sigma)
+    assert value == pytest.approx(merged[DERIVED_PROPERTY], abs=1e-9), (
+        "the risk changed when it moved, so it is a different judgement and not a relocation"
+    )
+
+
+def test_a_prior_is_at_the_corpus_mean_so_its_z_is_zero(tmp_path):
+    """**And its risk is therefore ONE HALF, where the constant said zero.**
+
+    A prior claiming `induced_fit_risk` 0.0 was a confident claim from a model fitted on
+    nothing. Computed, a prediction at the corpus mean standardises to z = 0 and the sigmoid
+    of that is 0.5 -- which is what `test_a_degenerate_corpus_gives_a_risk_near_a_half...`
+    already said the honest answer looks like. **A served number changed**; it is asserted
+    here so it cannot drift back silently.
+    """
+    from asteer.registry import ModelRegistry
+    from asteer.risk import combine_risk, z_key
+    from examples.impress.small_molecule_binding.preorg_train_wrapper import (
+        preorg_predictor, write_prior)
+
+    root = str(tmp_path / "registry")
+    write_prior(root, "pocket_preorg.preorg_rmsd")
+    registry = ModelRegistry(root)
+    predict = preorg_predictor(str(registry.version_dir("pocket_preorg.preorg_rmsd", 0)),
+                               registry.read_manifest("pocket_preorg.preorg_rmsd", 0))
+    values, sigmas = predict({"structure": "/does/not/exist.pdb", "pocket_selection": ""})
+
+    assert values[z_key("preorg_rmsd")] == 0.0, "a prior IS the corpus mean, by construction"
+    assert "ligand_rmsf" not in values, (
+        "a per-property prior must not serve a number behind another property's pointer"
+    )
+    assert sigmas == {}, "a prior reports no sigma; that has not changed"
+    both_priors, _ = combine_risk({"preorg_rmsd": 0.0, "ligand_rmsf": 0.0},
+                                  {"preorg_rmsd": 0.0, "ligand_rmsf": 0.0})
+    assert both_priors == pytest.approx(0.5)
