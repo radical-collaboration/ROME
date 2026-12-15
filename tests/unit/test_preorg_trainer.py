@@ -80,6 +80,34 @@ def _corpus(n_groups: int = 5, per_group: int = 4, prop: str = "preorg_rmsd") ->
     return rows
 
 
+def _noisy_corpus(n_groups: int = 5, per_group: int = 4, noise: float = 0.3,
+                  scale: float = 1.0) -> list:
+    """`_corpus`, but the target is not a deterministic function of the features.
+
+    **The default corpus is noiseless** -- `_row` sets `value = 2.0 * x0` exactly -- so a
+    well-fitted variance head is *supposed* to drive `log_var` to the floor there, and a test
+    that forbade it would be asserting the wrong thing. Real labels have measurement noise:
+    `md_label`'s own `sigma` is 0.05-0.11 against corpus spreads of 0.03-0.32. The noise here
+    is a fixed deterministic pattern rather than a PRNG draw, so the fixture is the same on
+    every run and a failure is reproducible.
+
+    **`scale` multiplies the target's units**, and the tests that use it say why: a property's
+    magnitude is the thing a raw-target fit cannot cope with. `rotamer_entropy` sits near 0.1
+    and `preorg_rmsd` near 1.27, so a trainer that only works at one magnitude is already
+    broken for this model's own three properties.
+    """
+    rows = _corpus(n_groups, per_group)
+    return [{**row, "value": (row["value"] + noise * math.sin(7.0 * i)) * scale}
+            for i, row in enumerate(rows)]
+
+
+def _spread_of(values) -> float:
+    """Population standard deviation, so a test can compare a sigma against the data's own."""
+    values = [float(v) for v in values]
+    centre = sum(values) / len(values)
+    return math.sqrt(sum((v - centre) ** 2 for v in values) / len(values))
+
+
 def _corpus_all(n_groups: int = 5, per_group: int = 4) -> list:
     """One corpus carrying all three of Model B's labels for every design.
 
@@ -434,6 +462,166 @@ def test_the_real_ensemble_reports_two_uncertainties(tmp_path):
     mean, sigma = predict([_seeded(0.0), _seeded(4.0)])
     assert len(mean) == len(sigma) == 2
     assert all(s > 0.0 for s in sigma), "a zero sigma would make the NLL infinite"
+
+
+def test_the_reported_sigma_is_the_size_of_the_errors_it_describes(tmp_path):
+    """**The defect job `25299408` found, as a test over the fit's output.**
+
+    Every published version of Model B reported a `sd` of 3.3 to 4.9 for properties whose own
+    corpus spread is 0.03 to 0.32, and the gate never said so because it checks `logo_r2`
+    first. The cause was not the clamp it looked like: early in training the mean is bad, the
+    residuals are genuinely large, and the NLL correctly drives `log_var` to the ceiling --
+    from which neither a clamp (zero gradient) nor a sigmoid (vanishing gradient) lets it
+    return. Replacing the clamp with a sigmoid made it **worse**, 1 member of 5 pinned to 4 of
+    5, which is why the fix is a standardised target and a mean-only warm-up instead.
+
+    **Asserted as a ratio, and the bar of 4 is set from measurement rather than taste.** On
+    this fixture the pre-fix trainer reports a ratio of 6.2 and the fixed one 1.7; on v5's
+    real corpus the pre-fix ratios were 11.4, 6.9 and 46.3 against 1.7, 1.3 and 1.8 after. A
+    bar of 4 separates those with room on both sides, and **it was checked to FAIL against the
+    reverted fix** -- a looser bar of 10, tried first, did not.
+    """
+    pytest.importorskip("torch.nn", reason="the real torch; conftest stubs the bare name")
+    from examples.impress.small_molecule_binding.preorg_train_wrapper import torch_ensemble
+
+    job = _job(tmp_path, _noisy_corpus(), epochs=200)
+    predict = torch_ensemble(job["examples"], job)
+    xs = [e["x"] for e in job["examples"]]
+    truth = [float(e["y"]) for e in job["examples"]]
+    mean, sigma = predict(xs)
+
+    residuals = sorted(abs(t - m) for t, m in zip(truth, mean))
+    med_residual = residuals[len(residuals) // 2]
+    med_sigma = sorted(sigma)[len(sigma) // 2]
+    spread = _spread_of(truth)
+
+    assert med_sigma < 4.0 * max(med_residual, 1e-6), (
+        f"the ensemble reports sd {med_sigma:.4f} for errors of {med_residual:.4f}. That is "
+        "the over-dispersion of row 208: a sigma an order of magnitude wider than the error "
+        "it describes is not an uncertainty, it is a saturated variance head"
+    )
+    assert med_sigma < 4.0 * spread, (
+        f"sd {med_sigma:.4f} against a corpus spread of {spread:.4f}: the model claims to be "
+        "far less certain than simply predicting the mean would be"
+    )
+
+
+def test_a_fit_keeps_its_variance_head_inside_the_bounds_rather_than_against_them(tmp_path):
+    """No member may sit pinned against a bound, which is what saturation looks like.
+
+    Measured on real data before the fix: 1 member of 5 for `preorg_rmsd`, 2 of 5 for
+    `ligand_rmsf`, and **5 of 5 for `rotamer_entropy`** -- two at the ceiling and three at the
+    floor. Because `Ensemble.__call__` averages the variances, one pinned member contributed
+    `exp(4)/5 = 10.92` where four healthy ones contributed 0.08 between them, so a single
+    saturated member set the whole ensemble's uncertainty.
+    """
+    pytest.importorskip("torch.nn", reason="the real torch; conftest stubs the bare name")
+    import torch
+
+    from examples.impress.small_molecule_binding.preorg_train_wrapper import (
+        LOG_VAR_BOUNDS, log_var_from, torch_ensemble,
+    )
+
+    lo, hi = LOG_VAR_BOUNDS
+    # **Ten times the default magnitude, and that is what makes this test bite.** At the
+    # fixture's natural scale the mean head fits `2 * x0` quickly enough that the variance
+    # head never meets a large residual, so the pre-fix trainer does not saturate and a test
+    # written there would guard nothing -- which was checked, not assumed. At 10x, the
+    # reverted fix pins all five members at the ceiling and this fails.
+    job = _job(tmp_path, _noisy_corpus(scale=10.0), epochs=200)
+    ensemble = torch_ensemble(job["examples"], job)
+    grid = torch.tensor([e["x"] for e in job["examples"]], dtype=torch.float32)
+    # **The per-member MEDIAN, which is the statistic the instrument reports** -- not the
+    # extreme over every row. On the real corpus not one row of any property is pinned after
+    # the fix, so the strict form holds there; on a 20-point fixture the net interpolates
+    # hard at the ends of its `x` range and a single boundary row can touch a bound without
+    # the member having saturated. A median at a bound is what "this member has stopped
+    # learning" looks like, and it is what was measured: 1 of 5, 2 of 5, and 5 of 5.
+    with torch.no_grad():
+        for index, net in enumerate(ensemble.members):
+            mapped = log_var_from(net(grid)[:, 1], ensemble.variance_transform)
+            middle = float(mapped.median())
+            assert middle < hi - 0.1, (
+                f"member {index} is pinned at the ceiling: its median log_var is "
+                f"{middle:.4f} against a bound of {hi}, so its variance head has stopped "
+                "learning and one member now sets the ensemble's sd for everybody"
+            )
+            assert middle > lo + 0.1, (
+                f"member {index} is pinned at the floor ({middle:.4f} against {lo}), which "
+                "is the overconfident half of the same defect"
+            )
+
+
+def test_the_target_scaler_travels_with_the_weights(tmp_path):
+    """A fit regresses a standardised target, so the scaler is part of the model.
+
+    Recomputing it at serve time would need the training corpus, which a stream does not have,
+    and recomputing it from the request would scale every prediction by the batch it happened
+    to arrive in. Same reason `property_name` and `featuriser` travel (J8).
+    """
+    pytest.importorskip("torch.nn", reason="the real torch; conftest stubs the bare name")
+    from examples.impress.small_molecule_binding.preorg_train_wrapper import load_state
+
+    job, version_dir = _fitted_version(tmp_path)
+    bundle = load_state(version_dir)
+    ensemble = bundle.ensembles["preorg_rmsd"]
+    truth = [float(e["y"]) for e in job["examples"]
+             if e.get("property_name") == "preorg_rmsd"]
+    centre = sum(truth) / len(truth)
+
+    assert ensemble.y_spread > 0.0
+    assert abs(ensemble.y_centre - centre) < 0.5 * _spread_of(truth), (
+        "the stored centre is nowhere near the corpus mean it was fitted on"
+    )
+    # And the predictions come back in the data's units, not in standard deviations.
+    # **Asserted on the SPREAD of the predictions**, because that is what the inverse
+    # transform restores: a serve-time path that forgot it would return a cloud of roughly
+    # unit spread whatever the property's units were, and a bounds check on the mean is loose
+    # enough to let that through -- which was measured, by mutating the inverse away and
+    # watching an earlier version of this assertion pass.
+    mean, sigma = ensemble([e["x"] for e in job["examples"]
+                            if e.get("property_name") == "preorg_rmsd"])
+    assert _spread_of(mean) > 0.5 * _spread_of(truth), (
+        f"predictions span {_spread_of(mean):.4f} where the data spans "
+        f"{_spread_of(truth):.4f}: these numbers are standard deviations being served under "
+        "a key whose consumers read the property's own units"
+    )
+
+
+def test_a_checkpoint_written_before_the_scaler_is_served_exactly_as_it_always_was(tmp_path):
+    """**v1-v5 must not change meaning**, because rows 207-209 rest on what they reported.
+
+    A state file with no `variance_transform` and no scaler was fitted under the hard clamp on
+    a raw target, so `clamp` and the identity scaler are that file's *actual* rule rather than
+    a fallback. Reading today's defaults into it would move a healthy raw `-2.35` from
+    `sd = 0.31` to `sd = 0.077` while the manifest went on claiming the same metrics.
+    """
+    pytest.importorskip("torch.nn", reason="the real torch; conftest stubs the bare name")
+    import torch
+
+    from examples.impress.small_molecule_binding.preorg_train_wrapper import (
+        STATE_NAME, load_state,
+    )
+
+    _, version_dir = _fitted_version(tmp_path)
+    path = os.path.join(version_dir, STATE_NAME)
+    state = torch.load(path, map_location="cpu", weights_only=False)
+    for saved in state["ensembles"].values():
+        saved.pop("variance_transform", None)
+        saved.pop("y_centre", None)
+        saved.pop("y_spread", None)
+    torch.save(state, path)
+
+    bundle = load_state(version_dir)
+    for prop, ensemble in bundle.ensembles.items():
+        assert ensemble.variance_transform == "clamp", (
+            f"{prop}: a pre-2026-12-14 checkpoint must read the rule it was fitted under, not "
+            "this version's default"
+        )
+        assert ensemble.y_centre == 0.0 and ensemble.y_spread == 1.0, (
+            f"{prop}: a checkpoint with no scaler regressed a raw target, so the identity is "
+            "its scaler and not a default"
+        )
 
 
 # -- the weights (item 52) ---------------------------------------------------
