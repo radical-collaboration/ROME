@@ -1,0 +1,126 @@
+"""R2's read-out: a real round over the two surviving properties, published and served.
+
+**Criteria G1, G4 and G7.** It runs `run_round` -- the shipped one, not a reimplementation --
+over the corpus a published job carries, then loads the version back through `preorg_predictor`
+and reports what a client would actually receive. The point is that every number here comes
+from the path a campaign uses, because the failure this episode risks is a contract that looks
+right in three files and disagrees at the one place they meet.
+
+It also reports the gate's own `logo_r2` per property, so G7 can say whether removing a
+property changed the two that remain. It should not: they are separate regressions sharing a
+corpus, and if their numbers move, something coupled them that nobody meant to.
+
+Exits 0 whatever the numbers say. The criteria are read from the output, never from an exit
+code -- `scan_sensitive.py` taught this project that lesson the other way round.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from typing import Any, Dict, List, Optional, Sequence
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_ROME_ROOT = os.path.abspath(os.path.join(_HERE, "..", "..", "..", ".."))
+if _ROME_ROOT not in sys.path:
+    sys.path.insert(0, _ROME_ROOT)
+
+from examples.impress.small_molecule_binding.preorg import (  # noqa: E402
+    DEFAULT_PROPERTIES,
+    DERIVED_PROPERTY,
+)
+from examples.impress.small_molecule_binding.preorg_train_wrapper import (  # noqa: E402
+    RISK_BASIS_METRIC,
+    SERVED_PROPERTIES,
+    preorg_predictor,
+    run_round,
+)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--job", required=True, help="a published round's job.json")
+    parser.add_argument("--out", required=True, help="where to write this round")
+    args = parser.parse_args(argv)
+
+    with open(args.job) as fh:
+        job = json.load(fh)
+
+    print("=" * 78)
+    print("R2: a round over the properties Model B still trains on")
+    print(f"  DEFAULT_PROPERTIES : {list(DEFAULT_PROPERTIES)}")
+    print(f"  SERVED_PROPERTIES  : {list(SERVED_PROPERTIES)}")
+    print(f"  corpus             : {len(job['examples'])} rows from {args.job}")
+    by_prop: Dict[str, int] = {}
+    for e in job["examples"]:
+        by_prop[str(e.get("property_name") or "")] = by_prop.get(
+            str(e.get("property_name") or ""), 0) + 1
+    print(f"  rows by property   : {by_prop}")
+    # **G2 at the point it matters.** The corpus the round reads still carries the dropped
+    # property; what changes is that the round does not name it.
+    print(f"  rotamer_entropy rows still present: {by_prop.get('rotamer_entropy', 0)}")
+
+    job = {**job,
+           "properties": list(DEFAULT_PROPERTIES),
+           "output_dir": os.path.join(args.out, "round"),
+           "registry_root": os.path.join(args.out, "registry")}
+    os.makedirs(job["output_dir"], exist_ok=True)
+
+    print()
+    print("--- running the shipped run_round")
+    out_dir = run_round(job)
+    with open(os.path.join(out_dir, "metrics.json")) as fh:
+        metrics = json.load(fh)
+
+    print()
+    print("G7: the gate's own numbers, per property")
+    print(f"  {'property':<20}{'logo_r2':>12}{'calib':>12}{'nll':>12}{'hold_n':>9}")
+    for prop, r in (metrics.get("per_property") or {}).items():
+        print(f"  {prop:<20}{r['logo_r2']:12.4f}{r['calibration']:12.4f}"
+              f"{r['nll']:12.4f}{r['holdout_n']:9d}")
+    print(f"  manifest headline (worst of the above): logo_r2 {metrics['logo_r2']:.4f}, "
+          f"calibration {metrics['calibration']:.4f}")
+
+    # Read the version off the registry rather than out of `metrics.json`: `_publish`
+    # decides it, and asking the thing that decided is one fewer assumption.
+    model_dir = os.path.join(job["registry_root"], str(job["model_id"]))
+    versions = sorted(int(d[1:]) for d in os.listdir(model_dir)
+                      if d.startswith("v") and d[1:].isdigit())
+    version = versions[-1]
+    version_dir = os.path.join(model_dir, f"v{version}")
+    print(f"  published v{version} under {model_dir}")
+    with open(os.path.join(version_dir, "manifest.json")) as fh:
+        manifest = json.load(fh)
+    print()
+    print("G4: what the manifest records about the risk's definition")
+    print(f"  notes: {manifest['notes']}")
+    print(f"  trained_on: {manifest.get('trained_on')!r}")
+
+    print()
+    print("G1/G4: what a client receives, through preorg_predictor")
+    values, sigmas = preorg_predictor(version_dir)({"embedding": job["examples"][0]["x"]})
+    for key in sorted(values):
+        sd = sigmas.get(key)
+        print(f"  {key:<24}{values[key]:12.4f}" + (f"   sd {sd:.4f}" if sd is not None else ""))
+    expected = {*SERVED_PROPERTIES, DERIVED_PROPERTY, RISK_BASIS_METRIC}
+    missing = sorted(expected - set(values))
+    extra = sorted(set(values) - expected)
+    print(f"  expected keys: {sorted(expected)}")
+    print(f"  MISSING: {missing or 'none'}    UNEXPECTED: {extra or 'none'}")
+    print(f"  {RISK_BASIS_METRIC} = {values.get(RISK_BASIS_METRIC)} "
+          f"(len(SERVED_PROPERTIES) = {len(SERVED_PROPERTIES)})")
+
+    with open(os.path.join(args.out, "r2_round.json"), "w") as fh:
+        json.dump({"metrics": metrics, "manifest": manifest,
+                   "served": values, "sigmas": sigmas,
+                   "missing": missing, "unexpected": extra,
+                   "rows_by_property": by_prop}, fh, indent=2)
+    print()
+    print(f"wrote {os.path.join(args.out, 'r2_round.json')}")
+    print("=" * 78)
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover
+    sys.exit(main())

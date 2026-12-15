@@ -40,7 +40,7 @@ TRAIN_COMPLETE_MARKER = "train_complete"
 
 __all__ = ["run_round", "main", "scaffold_split", "evaluate", "Ensemble", "Bundle",
            "load_state", "preorg_predictor", "STATE_NAME", "TRAIN_COMPLETE_MARKER",
-           "DERIVED_PROPERTY", "SCALE_FLOOR", "SERVED_PROPERTIES",
+           "DERIVED_PROPERTY", "SCALE_FLOOR", "SERVED_PROPERTIES", "RISK_BASIS_METRIC",
            "PRIOR_NAME", "PRIOR_VALUES", "write_prior"]
 
 
@@ -56,16 +56,37 @@ __all__ = ["run_round", "main", "scaffold_split", "evaluate", "Ensemble", "Bundl
 #: the wrapper. A test is what keeps one string one string.
 DERIVED_PROPERTY = "induced_fit_risk"
 
-#: The three quantities a served version must hold, because `preorg_score/spec.yaml` puts all
-#: four of its metrics in `metrics_reported` and a missing one is an integrity failure by the
-#: toolkit's own rule.
+#: The quantities a served version must hold, because `preorg_score/spec.yaml` puts each of
+#: them in `metrics_reported` and a missing one is an integrity failure by the toolkit's own
+#: rule.
 #:
 #: A round may name fewer -- a corpus with only one label type is a real situation and fitting
 #: it is honest -- but the result is **not servable**, and `preorg_predictor` says so by name
-#: rather than serving three keys and omitting the fourth. `sigmoid(z)` over one quantity is a
-#: perfectly good number and a different one from the judgement over three, and giving it the
+#: rather than serving some keys and omitting others. `sigmoid(z)` over one quantity is a
+#: perfectly good number and a different one from the judgement over two, and giving it the
 #: same name is how a metric quietly changes meaning between versions.
-SERVED_PROPERTIES: tuple = ("preorg_rmsd", "rotamer_entropy", "ligand_rmsf")
+#:
+#: **THIS TUPLE SHRANK FROM THREE TO TWO ON 2026-12-15** (R2), so `induced_fit_risk` IS a
+#: different number from this version on, and that is the thing the paragraph above warns
+#: about happening silently. It does not happen silently here:
+#:
+#: - `RISK_BASIS_METRIC` is served beside the risk, so a consumer can tell the two apart;
+#: - `run_round` writes the property names into the manifest's notes;
+#: - **`Bundle.RISK_WEIGHTS` is `{}`**, so the weights fall back to `1/len(ensembles)` and
+#:   rebalanced from 1/3 to 1/2 **with no diff at all** -- which is the second reason this
+#:   needed recording rather than a comment.
+#:
+#: **Risk values from before and after this version are not comparable.**
+SERVED_PROPERTIES: tuple = ("preorg_rmsd", "ligand_rmsf")
+
+#: How many properties `induced_fit_risk` was computed over, served beside it.
+#:
+#: **A count and not a name list, because the channel carries floats.** A tool's metrics are
+#: `dict[str, float]` (`PreorgScoreAgent._metrics`), so a string cannot be served at all --
+#: and a count is enough for the failure the guard in `Bundle.risk` names, which is a
+#: consumer unable to tell a 2-property risk from a 3-property one. The names go in the
+#: manifest, where a string is allowed and where a response's version can be looked up.
+RISK_BASIS_METRIC = "induced_fit_risk_n"
 
 #: Where a prior keeps its constants, beside the weights a fitted version would write. A file
 #: rather than a constant in this module, so the registry records what was actually served: a
@@ -97,9 +118,12 @@ PRIOR_NAME = "prior.json"
 #: corpus scale (decision L2), and the corpus mean's z-score is zero.
 PRIOR_VALUES: Dict[str, float] = {
     "preorg_rmsd": 1.401,
-    "rotamer_entropy": 0.187,
     "ligand_rmsf": 0.908,
     DERIVED_PROPERTY: 0.0,
+    # **The basis the risk above was computed over** (R2, decision D). It lives HERE rather
+    # than being added by the prior's predictor, so a prior and a fitted version serve
+    # byte-identical key sets and no client's metrics depend on which one answered.
+    RISK_BASIS_METRIC: float(len(SERVED_PROPERTIES)),
 }
 
 #: The smallest standard deviation a property's corpus may have before the z-score stops
@@ -590,6 +614,9 @@ def _prior_predictor(version_dir: str):
         )
 
     def predict(features):  # noqa: ARG001 -- a flat prior reads no features, by decision
+        # The prior serves the same keys a fitted version does, this one included: a client
+        # that branched on whether the basis was present would be branching on which kind of
+        # version answered, which is what the version in the response already says.
         return dict(values), {}
 
     return predict
@@ -702,6 +729,16 @@ def preorg_predictor(version_dir: str, manifest: Any = None):
         # stream rather than the agent because the scale it z-scores against is a fact about
         # the fit. `PreorgScoreAgent` only passes values through; it has no corpus.
         value[DERIVED_PROPERTY], sigma[DERIVED_PROPERTY] = ensemble.risk(value, sigma)
+        # **And what it was computed OVER, beside it** (R2, decision D). The risk changed
+        # meaning on 2026-12-15 when `SERVED_PROPERTIES` went from three to two, and the
+        # weights rebalanced from 1/3 to 1/2 with no diff because `RISK_WEIGHTS` is empty.
+        # Without this a consumer comparing a value from v5 with one from v6 has no way to
+        # know they are different quantities -- which is the exact failure `Bundle.risk`'s
+        # refusal message names.
+        # Decision D: say what the risk was a judgement OVER, because the set shrank from
+        # three to two on 2026-12-15 and `RISK_WEIGHTS` being empty rebalanced the weights
+        # from 1/3 to 1/2 with no diff -- two different quantities under one name otherwise.
+        value[RISK_BASIS_METRIC] = PRIOR_VALUES[RISK_BASIS_METRIC]
         return value, sigma
 
     return predict
@@ -1093,6 +1130,13 @@ def _publish(job: Dict[str, Any], report: Dict[str, Any], elapsed: float) -> int
         notes=" ".join(filter(None, [
             str(job.get("notes") or ""),
             f"properties={'+'.join(str(p) for p in job['properties'])}",
+            # **What `induced_fit_risk` was computed OVER, by name** (R2, decision D). Not
+            # the same question as `properties=` above: that is what the round FITTED, this
+            # is what the derived metric is a judgement over, and a round may fit more than
+            # it serves. Recorded because the set shrank from three to two on 2026-12-15 and
+            # the weights rebalanced from 1/3 to 1/2 with no diff -- so a reader comparing a
+            # risk across versions needs the version to say which quantity it is.
+            f"risk_basis={'+'.join(str(p) for p in SERVED_PROPERTIES)}",
             # Both counts, because they answer different questions and J2 showed how far
             # apart they can be: how many clusters the corpus has, and how many the grouped
             # fold actually held out.
