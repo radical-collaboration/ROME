@@ -992,13 +992,17 @@ def run_round(job: Dict[str, Any], *, fit: Optional[Fitter] = None) -> str:
             "reaches here without them was built by something else"
         )
 
-    # **One report per property, and the manifest carries the worst of each.** A version is one
-    # promotion decision over three regressions, so promoting on the best of them would serve
-    # two keys on a third's strength -- and `preorg_score`'s clients read each key as its own
-    # quantity. The per-property numbers are in `metrics.json` and in the notes; the gate reads
-    # the conservative ones.
+    # **One report per property, and since R2b each gets its OWN VERSION.** `_worst_of` used to
+    # fold these into one manifest taking the most conservative value of every field, because a
+    # version was one promotion decision over several regressions and promoting on the best of
+    # them would have served two keys on a third's strength. That was sound while the three were
+    # served as one bundle -- and it also made a working model invisible: `ligand_rmsf` reached
+    # `logo_r2` 0.686 and was refused on `preorg_rmsd`'s -0.434 (backlog 209). Per-property
+    # versions remove the ambiguity at its source instead of guarding it, so `_worst_of` is
+    # DELETED rather than taught a mode.
     reports = {prop: evaluate(rows, job, fitter) for prop, rows in by_property.items()}
-    report = _worst_of(reports, properties)
+    report = dict(reports[properties[0]]) if len(properties) == 1 else _merged_shape(reports,
+                                                                                    properties)
 
     weights = "none"
     fitted: Dict[str, Any] = {}
@@ -1031,6 +1035,26 @@ def run_round(job: Dict[str, Any], *, fit: Optional[Fitter] = None) -> str:
     elapsed = time.process_time() - started
 
     version = _publish(job, report, elapsed)
+
+    # **R2b commit 1: one version per property, under its own id.** The merged version above is
+    # still published and is still what `preorg_score` reads -- serving moves in commit 2 -- so
+    # the loop is unchanged while the gate starts judging each property on its own evidence.
+    # **The transitional duplication is deliberate**: for one commit the same fit is published
+    # under three ids, which is the price of changing the gate without stopping serving.
+    per_property: Dict[str, int] = {}
+    for prop in properties:
+        if prop not in fitted:
+            # No weights, so no version: a property that did not fit simply has none, which is
+            # how per-property versions answer `Bundle`'s partial-artifact objection.
+            continue
+        prop_id = f"{job['model_id']}.{prop}"
+        prop_report = {**reports[prop], "weights": weights,
+                       "per_property": {prop: reports[prop]}}
+        per_property[prop_id] = _publish(
+            {**job, "properties": [prop]}, prop_report, elapsed,
+            model_id=prop_id, trained_on=prop)
+    report["per_property_versions"] = per_property
+
     with open(os.path.join(output_dir, "metrics.json"), "w") as fh:
         json.dump({**report, "version": version,
                    "train_seconds_cpu": elapsed}, fh, indent=2)
@@ -1040,8 +1064,13 @@ def run_round(job: Dict[str, Any], *, fit: Optional[Fitter] = None) -> str:
     return output_dir
 
 
-def _worst_of(reports: Dict[str, Dict[str, Any]], order: Sequence[str]) -> Dict[str, Any]:
+def _merged_shape(reports: Dict[str, Dict[str, Any]], order: Sequence[str]) -> Dict[str, Any]:
     """One report from several: the **most conservative** value of each field.
+
+    **This was `_worst_of`, and R2b retired what it was FOR.** Nothing is gated on its output
+    any more -- the gate reads the per-property versions. It survives only to keep the legacy
+    merged version's manifest the shape it has always been, for the one commit before serving
+    moves, and goes with it. **Do not gate anything on this.**
 
     Worst and not mean, for the reason the loop above gives: a mean would let a strong
     regression carry a weak one past the gate, and the three keys are read separately by
@@ -1088,7 +1117,8 @@ def _version_dir(job: Dict[str, Any]) -> str:
     return str(_registry(job).version_dir(job["model_id"], _next_version(job)))
 
 
-def _publish(job: Dict[str, Any], report: Dict[str, Any], elapsed: float) -> int:
+def _publish(job: Dict[str, Any], report: Dict[str, Any], elapsed: float,
+             *, model_id: str = "", trained_on: str = "") -> int:
     """Write `v{N}` through `asteer.registry`, **unpromoted**.
 
     Only the controller flips the promoted pointer (CON-6). A trainer that promoted its own
@@ -1100,9 +1130,14 @@ def _publish(job: Dict[str, Any], report: Dict[str, Any], elapsed: float) -> int
     from asteer.registry import ModelRegistry  # noqa: PLC0415
 
     registry = ModelRegistry(job["registry_root"])
-    version = _next_version(job)
+    # **R2b: a per-property version is published under its OWN id**, so it gets its own version
+    # sequence and its own promoted pointer. `_next_version` reads the registry, so passing the
+    # id through is the whole of it -- `asteer.registry` is keyed on `model_id` end to end and
+    # needed no change at all.
+    model_id = model_id or job["model_id"]
+    version = _next_version({**job, "model_id": model_id})
     manifest = ModelManifest(
-        model_id=job["model_id"],
+        model_id=model_id,
         version=version,
         trained_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),
         corpus_size=int(job["corpus_size"]),
@@ -1121,7 +1156,9 @@ def _publish(job: Dict[str, Any], report: Dict[str, Any], elapsed: float) -> int
         # each one to be a property this model may serve (asteer J12): a version that fitted
         # two of its own and one of somebody else's is not promotable on the strength of the
         # two, because `preorg_score`'s clients read each key as its own quantity.
-        trained_on=",".join(str(p) for p in job["properties"]),
+        # One property for a per-property version, which is what lets the gate judge it on its
+        # own evidence instead of on its weakest sibling's.
+        trained_on=trained_on or ",".join(str(p) for p in job["properties"]),
         min_holdout_n=int(job["min_holdout_n"]),
         min_effect_size=float(job["min_effect_size"]),
         # CPU wall clock, as what it is. Never converted into a GPU-hour (backlog item 48).

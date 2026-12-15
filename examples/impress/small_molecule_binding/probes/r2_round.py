@@ -44,6 +44,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--out", required=True, help="where to write this round")
     args = parser.parse_args(argv)
 
+    # **WHICH asteer answered.** Printed, not assumed: this probe once reported `model_unknown`
+    # for both properties because the job ran it under `python -I`, and `-I` implies `-E`, so
+    # PYTHONPATH was ignored and the MAIN checkout's `asteer` was imported -- the one without
+    # the per-property table. The numbers looked like a gate verdict and were an import.
+    import asteer  # noqa: PLC0415
+    from asteer.promotion import PROPERTIES_FOR_MODEL  # noqa: PLC0415
+    print(f"asteer from   : {asteer.__file__}")
+    print(f"gate knows    : {sorted(PROPERTIES_FOR_MODEL)}")
+
     with open(args.job) as fh:
         job = json.load(fh)
 
@@ -111,10 +120,34 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     print(f"  {RISK_BASIS_METRIC} = {values.get(RISK_BASIS_METRIC)} "
           f"(len(SERVED_PROPERTIES) = {len(SERVED_PROPERTIES)})")
 
+    # R2b: the per-property versions, and the gate's verdict on each ALONE.
+    print()
+    print("R2b H1/H2: one version per property, judged on its own evidence")
+    from asteer.promotion import decide  # noqa: PLC0415
+
+    per_property = {}
+    for prop in SERVED_PROPERTIES:
+        prop_id = f"{job['model_id']}.{prop}"
+        versions = sorted(int(d[1:]) for d in os.listdir(
+            os.path.join(job["registry_root"], prop_id))
+            if d.startswith("v") and d[1:].isdigit())
+        with open(os.path.join(job["registry_root"], prop_id, f"v{versions[-1]}",
+                               "manifest.json")) as fh:
+            pm = json.load(fh)
+        from asteer.contracts import ModelManifest, from_mapping  # noqa: PLC0415
+        d = decide(from_mapping(ModelManifest, pm))
+        per_property[prop_id] = {"version": versions[-1], "trained_on": pm.get("trained_on"),
+                                 "logo_r2": pm.get("logo_r2"),
+                                 "calibration": pm.get("calibration"),
+                                 "outcome": d.outcome.name, "rule": d.rule}
+        print(f"  {prop_id:32} v{versions[-1]}  trained_on={pm.get('trained_on')!r:16}"
+              f" logo_r2={pm.get('logo_r2'):8.4f}  {d.outcome.name:10} {d.rule or ''}")
+
     with open(os.path.join(args.out, "r2_round.json"), "w") as fh:
         json.dump({"metrics": metrics, "manifest": manifest,
                    "served": values, "sigmas": sigmas,
                    "missing": missing, "unexpected": extra,
+                   "per_property_versions": per_property,
                    "rows_by_property": by_prop}, fh, indent=2)
     print()
     print(f"wrote {os.path.join(args.out, 'r2_round.json')}")

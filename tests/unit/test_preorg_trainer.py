@@ -1345,3 +1345,116 @@ def test_the_prior_and_a_fitted_version_serve_the_same_keys(tmp_path):
         f"the prior serves {sorted(set(prior) ^ set(fitted))} differently from a fitted "
         "version, so a client's metrics depend on which one happened to answer"
     )
+
+
+# -- R2b commit 1: gate per property (2026-12-15) -----------------------------
+
+
+def test_a_round_publishes_one_version_per_property_under_its_own_id(tmp_path):
+    """**Decision E: one model id per property**, so each gets its own promoted pointer.
+
+    `asteer.registry` is keyed on `model_id` end to end -- `model_dir`, `versions`, `promoted`,
+    `publish`, `promote` -- so two ids give two independent promotion decisions with no new
+    mechanism and no change to that module. This asserts the trainer actually uses it.
+    """
+    pytest.importorskip("torch.nn", reason="the real torch; conftest stubs the bare name")
+    from examples.impress.small_molecule_binding.preorg import DEFAULT_PROPERTIES
+
+    job, _ = _fitted_version(tmp_path)
+    registry = ModelRegistry(job["registry_root"])
+
+    for prop in DEFAULT_PROPERTIES:
+        prop_id = f"pocket_preorg.{prop}"
+        assert registry.versions(prop_id) == [0], f"{prop_id} published no version"
+        manifest = registry.read_manifest(prop_id, 0)
+        assert manifest.trained_on == prop, (
+            "a per-property version must name ONE property, or the gate is back to judging a "
+            "bundle by its worst member"
+        )
+        assert registry.promoted(prop_id) is None, (
+            "R2b commit 1 makes promotion possible and does not flip the pointer (decision iii)"
+        )
+
+
+def test_the_working_property_is_promotable_while_the_failing_one_is_not(tmp_path):
+    """**THE HEADLINE: the exact pair `_worst_of` made impossible.**
+
+    `ligand_rmsf` reached `logo_r2` 0.686 against a 0.938 ceiling and was refused anyway,
+    because the merged manifest carried `preorg_rmsd`'s -0.434 (backlog 209). Judged on its own
+    evidence it promotes, and `preorg_rmsd` is still correctly held -- which is the whole point
+    of splitting the id, stated as the behaviour rather than as the structure.
+
+    The numbers are substituted rather than fitted: this test is about the GATE's verdict given
+    a property's own evidence, and R2's job 25366210 is what measured the evidence.
+    """
+    import dataclasses
+
+    from asteer.promotion import decide
+
+    pytest.importorskip("torch.nn", reason="the real torch; conftest stubs the bare name")
+    job, _ = _fitted_version(tmp_path)
+    registry = ModelRegistry(job["registry_root"])
+
+    #: property -> (logo_r2, calibration, nll), measured by job 25366210.
+    measured = {"preorg_rmsd": (-0.4339, 0.9080, 0.4501),
+                "ligand_rmsf": (0.6863, 1.5374, -0.6159)}
+    verdicts = {}
+    for prop, (r2, calibration, nll) in measured.items():
+        manifest = dataclasses.replace(
+            registry.read_manifest(f"pocket_preorg.{prop}", 0),
+            logo_r2=r2, calibration=calibration, nll=nll,
+            holdout_n=8, n_holdout_groups=4,
+        )
+        verdicts[prop] = decide(manifest)
+
+    assert verdicts["ligand_rmsf"].outcome.name == "PROMOTE", (
+        f"the one model that works is still invisible: {verdicts['ligand_rmsf'].rule}"
+    )
+    assert verdicts["preorg_rmsd"].outcome.name == "HOLD"
+    assert verdicts["preorg_rmsd"].rule == "logo_r2_not_positive"
+
+
+def test_the_legacy_id_still_judges_the_versions_published_under_it(tmp_path):
+    """**Decision (ii) has a code consequence, and this is it.**
+
+    v1-v5 stay readable in place, which means the id they were published under must stay
+    meaningful. Drop `pocket_preorg` from `PROPERTIES_FOR_MODEL` and every historical manifest
+    starts returning `model_unknown` instead of the `logo_r2_not_positive` that rows 207-209
+    cite -- silently changing what the evidence says when it is re-checked.
+    """
+    import dataclasses
+
+    from asteer.promotion import PROPERTIES_FOR_MODEL, decide
+
+    pytest.importorskip("torch.nn", reason="the real torch; conftest stubs the bare name")
+    assert "pocket_preorg" in PROPERTIES_FOR_MODEL, "the legacy id is load-bearing; see above"
+
+    job, _ = _fitted_version(tmp_path)
+    legacy = dataclasses.replace(
+        ModelRegistry(job["registry_root"]).read_manifest("pocket_preorg", 0),
+        trained_on="preorg_rmsd,ligand_rmsf", logo_r2=-233.31,
+        holdout_n=8, n_holdout_groups=4, calibration=1.0,
+    )
+    decision = decide(legacy)
+    assert decision.rule == "logo_r2_not_positive", (
+        f"a v1-v5 era manifest now reads {decision.rule!r}; the record no longer reproduces"
+    )
+
+
+def test_rotamer_entropys_label_survives_the_split_too(tmp_path):
+    """The trap R2b could have walked into one episode after R2 protected against it.
+
+    `FEATURISER_FOR_PROPERTY`'s values are MODEL IDS, and `rotamer_entropy` still points at
+    `pocket_preorg`. Had the split removed that id, the featuriser lookup would fail and
+    `labels_workflow.record` would RAISE -- destroying the measurement R2 went out of its way
+    to keep, by way of a change that looks like it is only about promotion.
+    """
+    from asteer.features import FEATURISER_FOR_MODEL, FEATURISER_FOR_PROPERTY
+
+    assert FEATURISER_FOR_PROPERTY["rotamer_entropy"] in FEATURISER_FOR_MODEL, (
+        "rotamer_entropy's featuriser no longer resolves, so its label stops being written"
+    )
+    for prop in ("preorg_rmsd", "ligand_rmsf"):
+        assert FEATURISER_FOR_MODEL[f"pocket_preorg.{prop}"] == "pocket-geom-1", (
+            "the split is about what may be PROMOTED, never about what a vector means"
+        )
