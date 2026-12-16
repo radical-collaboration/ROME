@@ -97,7 +97,7 @@ try:
         LigAnchorConfig, LigAnchorTrainer,
     )
     from examples.impress.small_molecule_binding.preorg import (
-        PocketPreorgConfig, PocketPreorgTrainer,
+        DEFAULT_PROPERTIES, PocketPreorgConfig, PocketPreorgTrainer,
     )
 except ModuleNotFoundError:  # pragma: no cover - exercised by the allocation, not by tests
     _here = os.path.dirname(os.path.abspath(__file__))
@@ -107,7 +107,7 @@ except ModuleNotFoundError:  # pragma: no cover - exercised by the allocation, n
     from affdelta import AffDeltaConfig, AffDeltaTrainer
     from corpus import LabelCorpus
     from liganchor import LigAnchorConfig, LigAnchorTrainer
-    from preorg import PocketPreorgConfig, PocketPreorgTrainer
+    from preorg import DEFAULT_PROPERTIES, PocketPreorgConfig, PocketPreorgTrainer
 
 import rome
 
@@ -121,14 +121,33 @@ from asteer.labels_workflow import PROPERTY_FOR_METRIC  # noqa: E402
 
 ABFE_PROPERTY = PROPERTY_FOR_METRIC["dg_abfe"][0]
 
-#: Model B's three, resolved through the naming contract rather than written out, and passed
-#: explicitly for the reason the comment above gives. All three in one round since J12: a
-#: version that served two of `preorg_score`'s metrics and not the third would fail
-#: `metrics_reported`, which is an integrity failure by the toolkit's own rule.
-PREORG_PROPERTIES = tuple(
-    PROPERTY_FOR_METRIC[metric][0]
-    for metric in ("preorg_rmsd", "rotamer_entropy", "ligand_rmsf")
-)
+#: Model B's properties, **taken from `preorg.DEFAULT_PROPERTIES` rather than listed here**,
+#: and still passed explicitly for the reason the comment above gives: a runner should name
+#: what it wants whatever the defaults are.
+#:
+#: **This line used to carry its own tuple, and that was the FIFTH copy of the three-property
+#: literal R2 was retyped into** (asteer backlog 212). R2 dropped `rotamer_entropy` as a
+#: trained target in `DEFAULT_PROPERTIES`, `SERVED_PROPERTIES`, `PROPERTIES_FOR_MODEL`,
+#: `PRIOR_VALUES` and both `preorg_score` specs -- and this driver put it back on every real
+#: round, because `_one_trainer` passes this tuple into `PocketPreorgConfig(properties=...)`
+#: and overrides the two-property default. Job `25394869`, the first promotion, published a
+#: trained `pocket_preorg.rotamer_entropy` for exactly that reason.
+#:
+#: **It read as careful, which is why it survived a review that found the other four**: the
+#: names were resolved through item 36's naming contract rather than spelled as bare strings.
+#: A contract lookup over a hard-coded list is still a hard-coded list.
+#:
+#: Deriving it here means a property leaves Model B in ONE edit. The reason the old comment
+#: gave for naming all three -- that a version serving two of `preorg_score`'s metrics and not
+#: the third fails `metrics_reported` -- expired with R2b: the gate judges one property per
+#: version now, and `preorg_score` asks each served id for its own metric.
+#: No `PROPERTY_FOR_METRIC` lookup here, and that is not a shortcut. `DEFAULT_PROPERTIES`
+#: already holds PROPERTY names; the contract maps a tool's METRIC to the property it
+#: supersedes, and for Model B's three the two names coincide (`preorg_rmsd` -> `preorg_rmsd`).
+#: Mapping a property through a metric table is a lookup that happens to be the identity, which
+#: is how a reader comes to believe a translation is occurring. `ABFE_PROPERTY` above is the
+#: real case: `dg_abfe` -> `dg_corrected`, where the names genuinely differ.
+PREORG_PROPERTIES = tuple(DEFAULT_PROPERTIES)
 PREORG_PROPERTY = PREORG_PROPERTIES[0]
 
 __all__ = [

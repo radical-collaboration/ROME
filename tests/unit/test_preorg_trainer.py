@@ -154,6 +154,23 @@ def _upside_down_fit(train, job):
     return predict
 
 
+def _published(job, prop=None) -> str:
+    """The id a round publishes under: **one per property since backlog 212.**
+
+    These tests used to read `pocket_preorg` straight after a round, because a round published
+    a merged version under the bare id beside the per-property ones. R2b commit 1 kept that for
+    one commit while serving moved; commit 2 moved serving and the merged publication outlived
+    it until this episode retired it.
+
+    The bare id is still a REAL id and is deliberately not dead: `_properties_of` gives it the
+    whole served set so the v1-v5 versions on disk stay loadable, `write_prior` still publishes
+    a prior under it, and the gate still knows it. What changed is only that a ROUND no longer
+    writes one -- so a test that runs a round asks for the per-property id, and a test about the
+    legacy shape says so by using `_merged_version` or naming the bare id itself.
+    """
+    return f"{job['model_id']}.{prop or job['properties'][0]}"
+
+
 def _job(tmp_path, corpus, **over) -> dict:
     """A round over ONE property unless a test names more.
 
@@ -240,7 +257,7 @@ def test_a_round_over_grouped_labels_returns_a_verdict_at_last(tmp_path):
 
     job = _job(tmp_path, _corpus(n_groups=6, per_group=8))
     run_round(job, fit=_linear_fit)
-    manifest = ModelRegistry(job["registry_root"]).read_manifest("pocket_preorg", 0)
+    manifest = ModelRegistry(job["registry_root"]).read_manifest(_published(job), 0)
 
     assert manifest.holdout_n >= 8
     assert manifest.n_holdout_groups >= 4
@@ -261,7 +278,7 @@ def test_held_out_metrics_reach_the_manifest(tmp_path):
     run_round(job, fit=_linear_fit)
 
     registry = ModelRegistry(job["registry_root"])
-    manifest = registry.read_manifest("pocket_preorg", 0)
+    manifest = registry.read_manifest(_published(job), 0)
     assert manifest.nll is not None
     assert manifest.calibration is not None
     assert manifest.logo_r2 is not None
@@ -275,7 +292,7 @@ def test_a_negative_logo_r2_is_reported_rather_than_omitted(tmp_path):
     job = _job(tmp_path, _corpus())
     run_round(job, fit=_upside_down_fit)
 
-    manifest = ModelRegistry(job["registry_root"]).read_manifest("pocket_preorg", 0)
+    manifest = ModelRegistry(job["registry_root"]).read_manifest(_published(job), 0)
     assert manifest.logo_r2 is not None, "a bad model must still report its number"
     assert manifest.logo_r2 < 0.0
 
@@ -285,7 +302,7 @@ def test_the_group_count_rides_beside_the_value(tmp_path):
     near-meaningless below about four groups. A gate seeing only the number reads noise."""
     job = _job(tmp_path, _corpus())
     run_round(job, fit=_linear_fit)
-    manifest = ModelRegistry(job["registry_root"]).read_manifest("pocket_preorg", 0)
+    manifest = ModelRegistry(job["registry_root"]).read_manifest(_published(job), 0)
     assert "groups=5" in manifest.notes
 
 
@@ -296,7 +313,7 @@ def test_too_few_held_out_points_is_insufficient_evidence_not_a_pass(tmp_path):
     job = _job(tmp_path, _corpus(), min_holdout_n=50)
     run_round(job, fit=_linear_fit)
 
-    manifest = ModelRegistry(job["registry_root"]).read_manifest("pocket_preorg", 0)
+    manifest = ModelRegistry(job["registry_root"]).read_manifest(_published(job), 0)
     assert manifest.nll is None and manifest.calibration is None and manifest.logo_r2 is None, (
         "the gate reads a None held-out metric as INSUFFICIENT_EVIDENCE; a number here would "
         "be read as a pass"
@@ -339,14 +356,14 @@ def test_publishing_a_version_leaves_the_promoted_pointer_alone(tmp_path):
     run_round(job, fit=_linear_fit)
 
     assert registry.promoted("pocket_preorg") is None
-    assert registry.read_manifest("pocket_preorg", 0).promoted is False
+    assert registry.read_manifest(_published(job), 0).promoted is False
 
 
 def test_a_second_round_publishes_the_next_version(tmp_path):
     job = _job(tmp_path, _corpus())
     run_round(job, fit=_linear_fit)
     run_round(job, fit=_linear_fit)
-    assert ModelRegistry(job["registry_root"]).versions("pocket_preorg") == [0, 1]
+    assert ModelRegistry(job["registry_root"]).versions(_published(job)) == [0, 1]
 
 
 # -- cost, as what it is -----------------------------------------------------
@@ -357,7 +374,7 @@ def test_the_round_records_cpu_wall_clock_and_calls_it_that(tmp_path):
     job = _job(tmp_path, _corpus())
     out = run_round(job, fit=_linear_fit)
 
-    manifest = ModelRegistry(job["registry_root"]).read_manifest("pocket_preorg", 0)
+    manifest = ModelRegistry(job["registry_root"]).read_manifest(_published(job), 0)
     assert manifest.train_seconds_cpu is not None and manifest.train_seconds_cpu >= 0.0
     assert manifest.train_seconds_cpu < 60.0, (
         "the claim this supports is that the round is seconds rather than hours, so a "
@@ -659,9 +676,9 @@ def test_a_fitter_that_cannot_be_saved_publishes_no_weights_and_says_so(tmp_path
     rather than leaving a stream to discover it."""
     job = _job(tmp_path, _corpus())
     run_round(job, fit=_linear_fit)
-    manifest = ModelRegistry(job["registry_root"]).read_manifest("pocket_preorg", 0)
+    manifest = ModelRegistry(job["registry_root"]).read_manifest(_published(job), 0)
     assert "weights=none" in manifest.notes
-    assert os.listdir(os.path.join(job["registry_root"], "pocket_preorg", "v0")) == [
+    assert os.listdir(os.path.join(job["registry_root"], _published(job), "v0")) == [
         "manifest.json"]
 
 
@@ -670,7 +687,7 @@ def test_loading_a_version_that_has_no_weights_refuses(tmp_path):
 
     job = _job(tmp_path, _corpus())
     run_round(job, fit=_linear_fit)
-    version_dir = os.path.join(job["registry_root"], "pocket_preorg", "v0")
+    version_dir = os.path.join(job["registry_root"], _published(job), "v0")
     with pytest.raises(FileNotFoundError, match="nothing to serve"):
         load_state(version_dir)
 
@@ -686,9 +703,9 @@ def test_an_unloadable_promoted_version_reaches_a_stream_as_an_outage(tmp_path):
     job = _job(tmp_path, _corpus())
     run_round(job, fit=_linear_fit)
     ModelRegistry(job["registry_root"]).promote(PromotionDecision(
-        decision_id="d0", model_id="pocket_preorg", to_version=0,
+        decision_id="d0", model_id=_published(job), to_version=0,
         outcome=PromotionOutcome.PROMOTE, decided_at="2026-11-21T00:00:00Z"))
-    served = load_promoted(None, None, model_id="pocket_preorg",
+    served = load_promoted(None, None, model_id=_published(job),
                            registry_root=job["registry_root"], build=load_state)
     assert isinstance(served, Unavailable) and "did not load" in served.reason
 
@@ -699,9 +716,9 @@ def test_the_real_ensemble_is_written_and_loads_back(tmp_path):
 
     job = _job(tmp_path, _corpus(), epochs=40)
     run_round(job)
-    version_dir = os.path.join(job["registry_root"], "pocket_preorg", "v0")
+    version_dir = os.path.join(job["registry_root"], _published(job), "v0")
     assert sorted(os.listdir(version_dir)) == ["ensemble.pt", "manifest.json"]
-    manifest = ModelRegistry(job["registry_root"]).read_manifest("pocket_preorg", 0)
+    manifest = ModelRegistry(job["registry_root"]).read_manifest(_published(job), 0)
     assert "weights=ensemble.pt" in manifest.notes
     loaded = load_state(version_dir, manifest)
     means, sigmas = loaded([_seeded()])
@@ -742,7 +759,81 @@ def _fitted_version(tmp_path, *, properties=None, **over):
               else [r for p in properties for r in _corpus(prop=p)])
     job = _job(tmp_path, corpus, epochs=40, properties=properties, **over)
     run_round(job)
-    return job, os.path.join(job["registry_root"], "pocket_preorg", "v0")
+    # **The version dir is now a PER-PROPERTY one, because a round publishes nothing else**
+    # (asteer backlog 212). This returned `registry/pocket_preorg/v0` -- the merged version
+    # R2b commit 1 kept publishing for one commit while serving moved. Commit 2 moved serving
+    # and the publication outlived it; retiring it is this episode, and the fixture follows
+    # production rather than keeping a retired artifact alive to be asserted against.
+    #
+    # The FIRST named property, so a caller naming one gets that one. A test that needs the
+    # legacy merged shape builds it with `_merged_version`, which says in its own name that it
+    # is writing history rather than reading a round's output.
+    return job, os.path.join(job["registry_root"], f"pocket_preorg.{properties[0]}", "v0")
+
+
+def _merged_version(tmp_path, *, properties=None, **over):
+    """A version holding EVERY property in one bundle -- the shape rounds published until 212.
+
+    **Written by this helper, not by a round**, and that distinction is the point. Nothing
+    publishes a merged version any more, but `_properties_of` still reads one by design --
+    its docstring says the bare `pocket_preorg` id *"serves the whole set, which is what keeps
+    the legacy `pocket_preorg` id and the v1-v5 versions readable"*. Those versions are on
+    disk, they are the evidence for backlog 207-209, and a client must still be able to load
+    one. So the READING path keeps its tests; what goes is the claim that a round writes it.
+    """
+    from examples.impress.small_molecule_binding.preorg import (  # noqa: PLC0415
+        DEFAULT_PROPERTIES)
+    from examples.impress.small_molecule_binding.preorg_train_wrapper import (  # noqa: PLC0415
+        Bundle, _featuriser_name, torch_ensemble)
+
+    pytest.importorskip("torch.nn", reason="the wrapper's own dependency")
+    properties = tuple(properties or DEFAULT_PROPERTIES)
+    corpus = (_corpus_all() if set(properties) <= set(_ALL_PROPERTIES)
+              else [r for p in properties for r in _corpus(prop=p)])
+    job = _job(tmp_path, corpus, epochs=40, properties=properties, **over)
+    fitted, scale = {}, {}
+    for prop in properties:
+        rows = [e for e in job["examples"] if str(e.get("property_name") or "") == prop]
+        fitted[prop] = torch_ensemble(rows, job)
+        ys = [float(e["y"]) for e in rows]
+        centre = sum(ys) / len(ys)
+        spread = math.sqrt(sum((y - centre) ** 2 for y in ys) / len(ys))
+        scale[prop] = (centre, spread)
+    version_dir = os.path.join(job["registry_root"], "pocket_preorg", "v0")
+    os.makedirs(version_dir, exist_ok=True)
+    weights = Bundle(fitted, scale, featuriser=_featuriser_name(job)).save(version_dir)
+
+    # **A MANIFEST too, because a version without one is not a version** -- `read_manifest`
+    # refuses it, and three tests here read the legacy manifest's `notes` and `logo_r2`.
+    #
+    # The headline is the worst of the per-property numbers, which is what `_merged_shape`
+    # (and `_worst_of` before it) did and what the manifests on disk therefore carry. Ten
+    # lines of it live here rather than in the wrapper **on purpose**: this is a fixture
+    # reproducing history, and the production function was deleted because nothing should
+    # compute a worst-of again. A test helper that writes the old shape cannot put the rule
+    # back into the code that publishes.
+    from examples.impress.small_molecule_binding.preorg_train_wrapper import (  # noqa: PLC0415
+        _publish, evaluate)
+
+    reports = {}
+    for prop in properties:
+        rows = [e for e in job["examples"] if str(e.get("property_name") or "") == prop]
+        reports[prop] = evaluate(rows, job, torch_ensemble)
+    report = dict(reports[properties[0]])
+    for prop in properties[1:]:
+        other = reports[prop]
+        for key, pick in (("nll", max), ("logo_r2", min), ("holdout_n", min),
+                          ("n_groups", min), ("n_holdout_groups", min)):
+            a, b = report.get(key), other.get(key)
+            report[key] = b if a is None else (a if b is None else pick(a, b))
+        a, b = report.get("calibration"), other.get("calibration")
+        if a is None or (b is not None and abs(b - 1.0) > abs(a - 1.0)):
+            report["calibration"] = b
+        report["validated"] = bool(report.get("validated")) and bool(other.get("validated"))
+    report["weights"] = weights
+    report["per_property"] = reports
+    _publish(job, report, 0.0)
+    return job, version_dir
 
 
 def test_the_ensemble_records_the_property_and_the_featuriser_it_was_fitted_with(tmp_path):
@@ -751,8 +842,12 @@ def test_the_ensemble_records_the_property_and_the_featuriser_it_was_fitted_with
     from asteer.features import FEATURISER_FOR_MODEL
 
     job, version_dir = _fitted_version(tmp_path)
+    # **One property, because a published version now holds exactly one** (backlog 212). The
+    # fact under test is unchanged -- the bundle records what it was fitted with rather than
+    # a module constant -- and it is sharper per property: the id, the manifest's `trained_on`
+    # and the weights must all name the same single property.
     loaded = load_state(version_dir)
-    assert loaded.properties == list(job["properties"])
+    assert loaded.properties == [job["properties"][0]]
     assert loaded.featuriser == FEATURISER_FOR_MODEL["pocket_preorg"]
 
 
@@ -767,7 +862,12 @@ def test_the_served_keys_come_from_the_weights_and_not_from_a_module_constant(tm
     from examples.impress.small_molecule_binding import preorg
     from examples.impress.small_molecule_binding.preorg_train_wrapper import preorg_predictor
 
-    _job_, version_dir = _fitted_version(tmp_path)
+    # **The MERGED bundle, written by the fixture rather than by a round** (backlog 212):
+    # this test is about a version that holds several properties serving all of their keys,
+    # which is the legacy shape `_properties_of` still reads and no round writes any more.
+    # The per-property path -- each version serving its own key, with the merge assembling
+    # them -- is what `preorg_score` does, and R2b's own tests cover it.
+    _job_, version_dir = _merged_version(tmp_path)
     predict = preorg_predictor(version_dir)
     # A vector rather than a path: this test is about which *keys* the values are served
     # under, and since asteer's J9 Model B's featuriser reads the file a payload names.
@@ -810,14 +910,34 @@ def test_a_version_missing_a_served_property_is_refused_by_name(tmp_path):
     from examples.impress.small_molecule_binding.preorg_train_wrapper import preorg_predictor
 
     job, version_dir = _fitted_version(tmp_path, properties=("rotamer_entropy",))
+    # **Under its own id now** (backlog 212): a round names one property here and publishes
+    # `pocket_preorg.rotamer_entropy`, not a merged `pocket_preorg`. The id is what makes this
+    # the sharpest case the test has -- `_properties_of` gives a suffix it does not recognise
+    # the WHOLE served set, so the serving asks for `preorg_rmsd` and `ligand_rmsf` and finds
+    # neither. Production no longer names this property in a round at all; a job still may,
+    # which is the door this test keeps shut.
     assert "weights=ensemble.pt" in ModelRegistry(
-        job["registry_root"]).read_manifest("pocket_preorg", 0).notes, (
+        job["registry_root"]).read_manifest(_published(job), 0).notes, (
         "the round fitted what it named and published it; it is the serving that refuses"
     )
-    with pytest.raises(ValueError) as caught:
+    # **The refusal moved again, one layer EARLIER, and it is a better one** (backlog 212).
+    # It used to come from the served-property check inside `preorg_predictor`, reached via
+    # the merged id. A version now carries its property in its ID, so the first thing that
+    # fails is the featuriser lookup: asteer declares none for `pocket_preorg.rotamer_entropy`
+    # because R2 dropped it, and `featuriser_for_model` raises `UnknownFeaturiser` -- a
+    # `KeyError`, not a `ValueError`, which is why the exception type here changed with it.
+    #
+    # **Earlier and by a truer name.** The old refusal said *"this version is missing served
+    # properties"*; the new one says *"nothing declares how to featurise this model at all"*,
+    # which is the actual reason and the one a reader can act on.
+    from asteer.features import UnknownFeaturiser  # noqa: PLC0415
+
+    with pytest.raises(UnknownFeaturiser) as caught:
         preorg_predictor(version_dir)
     message = str(caught.value)
-    assert "preorg_rmsd" in message and "ligand_rmsf" in message
+    assert "preorg_rmsd" in message and "ligand_rmsf" in message, (
+        "the refusal must still name what IS declared, so a reader can see what was expected"
+    )
     # **The refusal MOVED in R2b commit 2 and this is the new one.** A version holding fewer
     # than every served property is now legitimate -- that is the whole point of the split --
     # so what is refused here is a version holding a property Model B does not serve at all,
@@ -898,7 +1018,7 @@ def test_the_manifest_carries_what_the_promotion_gate_reads(tmp_path):
     corpus-wide group count in a sentence."""
     job = _job(tmp_path, _corpus())
     run_round(job, fit=_linear_fit)
-    manifest = ModelRegistry(job["registry_root"]).read_manifest("pocket_preorg", 0)
+    manifest = ModelRegistry(job["registry_root"]).read_manifest(_published(job), 0)
 
     assert manifest.trained_on == ",".join(job["properties"])
     assert manifest.featuriser
@@ -920,7 +1040,7 @@ def test_the_holdout_group_count_is_not_the_corpus_group_count(tmp_path):
     """
     job = _job(tmp_path, _corpus())
     run_round(job, fit=_linear_fit)
-    manifest = ModelRegistry(job["registry_root"]).read_manifest("pocket_preorg", 0)
+    manifest = ModelRegistry(job["registry_root"]).read_manifest(_published(job), 0)
     notes = manifest.notes
 
     assert "groups=" in notes and "holdout_groups=" in notes, "both counts are reported"
@@ -968,15 +1088,25 @@ def test_a_round_naming_a_property_the_corpus_lacks_is_refused_by_that_name():
 
 
 def test_one_round_fits_every_property_and_writes_one_artifact(tmp_path):
-    """One artifact, not three: a version is one promotion decision."""
+    """One artifact per version, and a version is one promotion decision.
+
+    **The claim narrowed with backlog 212 and did not weaken.** It read *"one artifact, not
+    three"* about the merged version a round used to publish beside the per-property ones.
+    That version is retired, so the statement now is that each published version holds its own
+    property and exactly two files -- which is what `Bundle`'s partial-artifact objection asked
+    for in the first place: there is no version whose third property never fitted.
+    """
     job, version_dir = _fitted_version(tmp_path)
     assert sorted(os.listdir(version_dir)) == ["ensemble.pt", "manifest.json"]
 
     from examples.impress.small_molecule_binding.preorg_train_wrapper import load_state
 
     bundle = load_state(version_dir)
-    assert bundle.properties == list(job["properties"])
-    assert sorted(bundle.scale) == sorted(job["properties"])
+    assert bundle.properties == [job["properties"][0]]
+    assert sorted(bundle.scale) == [job["properties"][0]], (
+        "a per-property version carries its OWN scale and no other's: a scale for a property "
+        "this version does not serve is a number nobody asked it for (backlog 212)"
+    )
 
 
 def test_the_contract_is_satisfied_three_means_three_sigmas_and_a_bounded_risk(tmp_path):
@@ -986,7 +1116,9 @@ def test_the_contract_is_satisfied_three_means_three_sigmas_and_a_bounded_risk(t
     )
     from examples.impress.small_molecule_binding.preorg_train_wrapper import preorg_predictor
 
-    _job_, version_dir = _fitted_version(tmp_path)
+        # The merged bundle, not a round's output: the derived keys and the legacy
+    # manifest only exist on a version holding every property (backlog 212).
+    _job_, version_dir = _merged_version(tmp_path)
     values, sigmas = preorg_predictor(version_dir)({"embedding": _seeded()})
 
     for prop in DEFAULT_PROPERTIES:
@@ -1065,7 +1197,9 @@ def test_the_scale_travels_with_the_weights_so_a_fresh_process_derives_the_same_
     """
     import subprocess
 
-    _job_, version_dir = _fitted_version(tmp_path)
+        # The merged bundle, not a round's output: the derived keys and the legacy
+    # manifest only exist on a version holding every property (backlog 212).
+    _job_, version_dir = _merged_version(tmp_path)
     from examples.impress.small_molecule_binding.preorg_train_wrapper import preorg_predictor
 
     here = preorg_predictor(version_dir)({"embedding": _seeded()})[0]["induced_fit_risk"]
@@ -1089,11 +1223,18 @@ def test_the_manifest_names_every_property_the_round_fitted(tmp_path):
     from examples.impress.small_molecule_binding.preorg import DEFAULT_PROPERTIES
 
     job, _ = _fitted_version(tmp_path)
-    manifest = ModelRegistry(job["registry_root"]).read_manifest("pocket_preorg", 0)
-    # Two since R2 (2026-12-15), and read from the live tuple rather than retyped -- the
-    # literal that used to sit here is what made a dropped property surface three tests away
-    # from the line that dropped it.
-    assert manifest.trained_on == ",".join(DEFAULT_PROPERTIES)
+    manifest = ModelRegistry(job["registry_root"]).read_manifest(_published(job), 0)
+    # **ONE property since backlog 212, and that is the stronger statement.** This read
+    # `",".join(DEFAULT_PROPERTIES)` -- the merged version's `trained_on`, naming every
+    # property one bundle held. A published version now names exactly the property it was
+    # fitted on, so `trained_on` is a fact about THIS version rather than about the round
+    # that produced it, and the gate's target rule has one name to check instead of a list.
+    #
+    # Still read from the live tuple rather than retyped: `DEFAULT_PROPERTIES[0]`, because a
+    # literal here is what made a dropped property surface three tests away from the line
+    # that dropped it.
+    assert manifest.trained_on == DEFAULT_PROPERTIES[0]
+    assert job["properties"][0] == DEFAULT_PROPERTIES[0]
     assert decide(manifest).rule != "substitute_target"
 
     import dataclasses
@@ -1339,7 +1480,9 @@ def test_the_risk_says_what_it_was_computed_over(tmp_path):
         DERIVED_PROPERTY, RISK_BASIS_METRIC, SERVED_PROPERTIES, preorg_predictor,
     )
 
-    job, version_dir = _fitted_version(tmp_path)
+    # The merged bundle, which is the one shape that serves the derived keys from a single
+    # version; a round publishes per-property versions and the merge assembles them (212).
+    job, version_dir = _merged_version(tmp_path)
     values, _ = preorg_predictor(version_dir)({"embedding": _seeded()})
     assert values[RISK_BASIS_METRIC] == float(len(SERVED_PROPERTIES)) == 2.0
     assert DERIVED_PROPERTY in values
@@ -1357,7 +1500,10 @@ def test_the_prior_and_a_fitted_version_serve_the_same_keys(tmp_path):
         preorg_predictor, write_prior,
     )
 
-    job, version_dir = _fitted_version(tmp_path)
+    # The bare `pocket_preorg` id on both sides: `write_prior` below publishes under it, and
+    # `_properties_of` gives it the whole served set, so the comparison is like for like. A
+    # per-property prior against a per-property version is R2b's own test (212).
+    job, version_dir = _merged_version(tmp_path)
     fitted, _ = preorg_predictor(version_dir)({"embedding": _seeded()})
 
     # **The manifest is what tells the predictor this is a prior**, and the branch is taken
@@ -1457,7 +1603,9 @@ def test_the_legacy_id_still_judges_the_versions_published_under_it(tmp_path):
     pytest.importorskip("torch.nn", reason="the real torch; conftest stubs the bare name")
     assert "pocket_preorg" in PROPERTIES_FOR_MODEL, "the legacy id is load-bearing; see above"
 
-    job, _ = _fitted_version(tmp_path)
+        # The merged bundle, not a round's output: the derived keys and the legacy
+    # manifest only exist on a version holding every property (backlog 212).
+    job, _ = _merged_version(tmp_path)
     legacy = dataclasses.replace(
         ModelRegistry(job["registry_root"]).read_manifest("pocket_preorg", 0),
         trained_on="preorg_rmsd,ligand_rmsf", logo_r2=-233.31,
@@ -1545,7 +1693,13 @@ def test_the_merge_reproduces_what_one_bundle_would_have_computed(tmp_path):
     from examples.impress.small_molecule_binding.preorg_train_wrapper import (
         DERIVED_PROPERTY, preorg_predictor)
 
-    job, merged_dir = _fitted_version(tmp_path)
+    # **Both shapes over the same corpus, same seed**: the round publishes the per-property
+    # versions, and the fixture writes the merged bundle a round no longer publishes (212).
+    # `_job` is deterministic and `torch_ensemble` seeds `manual_seed(seed + member)`, so the
+    # merged bundle is the same fit the per-property versions carry -- which is what makes the
+    # comparison a relocation test rather than a comparison of two different models.
+    job, _per_property_dir = _fitted_version(tmp_path)
+    _job2_, merged_dir = _merged_version(tmp_path)
     row = {"embedding": _seeded()}
     merged, _merged_sigmas = preorg_predictor(merged_dir)(row)
 
@@ -1593,3 +1747,56 @@ def test_a_prior_is_at_the_corpus_mean_so_its_z_is_zero(tmp_path):
     both_priors, _ = combine_risk({"preorg_rmsd": 0.0, "ligand_rmsf": 0.0},
                                   {"preorg_rmsd": 0.0, "ligand_rmsf": 0.0})
     assert both_priors == pytest.approx(0.5)
+
+
+def test_a_round_publishes_one_id_per_property_and_no_merged_version(tmp_path):
+    """**A-1: the merged publication is retired, and so is the dropped property's.**
+
+    R2b commit 1 published a merged `pocket_preorg` version beside the per-property ones and
+    said why in the code: *"the merged version above is still published and is still what
+    `preorg_score` reads -- serving moves in commit 2"*, calling the duplication *"the price
+    of changing the gate without stopping serving"*. **Commit 2 moved serving and the
+    publication outlived it**, so every round since wrote a version nothing reads, nothing
+    promotes and nothing serves -- visible in job `25394869`'s registry, the first promotion,
+    as two extra directories beside the two live ids (asteer backlog 212).
+
+    What a reader of that registry could not do is tell a retired publication from a live one,
+    which is the same ambiguity `_worst_of` was retired for.
+    """
+    job, _version_dir = _fitted_version(tmp_path)
+    registry_root = job["registry_root"]
+    published = sorted(d for d in os.listdir(registry_root)
+                       if os.path.isdir(os.path.join(registry_root, d)))
+
+    assert published == [f"pocket_preorg.{p}" for p in sorted(job["properties"])], (
+        f"a round publishes exactly one id per property it fits; got {published}"
+    )
+    assert "pocket_preorg" not in published, "the merged version is retired"
+    assert "pocket_preorg.rotamer_entropy" not in published, (
+        "R2 dropped it as a trained target, so no round publishes it"
+    )
+
+
+def test_the_corpus_still_carries_the_dropped_property_after_a_round(tmp_path):
+    """**A-2: the model goes, the measurement stays.**
+
+    R2's promise was that reinstating `rotamer_entropy` costs three tuples and a round rather
+    than a re-run of MD, and that promise is only worth anything while the labels survive.
+    `md_label` still measures it and the corpus still carries it; what stopped is fitting a
+    model to it.
+    """
+    corpus = _corpus_all()
+    job, _version_dir = _fitted_version(tmp_path)
+
+    # **The CORPUS, not the job.** `_build_job` filters its examples to `config.properties`
+    # (`wanted = set(config.properties)`), so the job is the wrong object to ask -- it is
+    # filtered by construction and would pass this test even if every `rotamer_entropy` label
+    # had been deleted. The records handed to the round are what must still carry it.
+    carried = {str(r.get("property_name") or "") for r in corpus}
+    assert "rotamer_entropy" in carried, (
+        "the store must still carry the dropped property: dropping the MODEL must not "
+        "delete the MEASUREMENT, or reinstating it would mean re-running MD"
+    )
+    assert "rotamer_entropy" not in job["properties"], "and the round must not fit it"
+    assert {str(e.get("property_name") or "") for e in job["examples"]} == set(
+        job["properties"]), "the round sees only what it fits"

@@ -286,11 +286,16 @@ def test_the_property_each_trainer_filters_on_is_the_one_the_label_store_writes(
         trainer = surrogates[model_id].manager.trainer.config.trainer
         assert trainer.config.property_name == runner.ABFE_PROPERTY, model_id
     b = surrogates[streams.MODEL_B].manager.trainer.config.trainer
-    # Model B names all three since J12, and the runner resolves each through the same
-    # mapping rather than writing any of them out -- so a change to the naming contract
-    # reaches B's round the same way it reaches C's.
+    # **Model B's properties come from `preorg.DEFAULT_PROPERTIES`, and this line used to spell
+    # them out** -- which made it the SIXTH copy of the three-property literal R2 was retyped
+    # into, and a test copy is the worst kind: it does not change behaviour, it certifies the
+    # stale behaviour as correct. R2 dropped `rotamer_entropy` and this assertion went on
+    # requiring it (asteer backlog 212).
+    from examples.impress.small_molecule_binding import preorg  # noqa: PLC0415
+
     assert b.config.properties == runner.PREORG_PROPERTIES
-    assert b.config.properties == ("preorg_rmsd", "rotamer_entropy", "ligand_rmsf")
+    assert b.config.properties == tuple(preorg.DEFAULT_PROPERTIES)
+    assert "rotamer_entropy" not in b.config.properties
 
 
 @pytest.mark.parametrize("build, model_id", [
@@ -571,3 +576,34 @@ def test_the_expansion_comes_from_asteer_and_is_not_a_prefix_split_done_here():
 
     with pytest.raises(KeyError):
         asd._stream_build("pocket_preorg.rotamer_entropy")
+
+
+def test_the_runner_takes_model_bs_properties_from_one_place_and_does_not_list_them():
+    """**The fifth copy of the three-property literal, and the one that decided real rounds.**
+
+    R2 dropped `rotamer_entropy` as a trained target from `DEFAULT_PROPERTIES`,
+    `SERVED_PROPERTIES`, `PROPERTIES_FOR_MODEL`, `PRIOR_VALUES` and both `preorg_score` specs,
+    and its read-out counted four places the literal had been retyped. There was a fifth, here
+    in the runner -- and `_one_trainer` passes it into `PocketPreorgConfig(properties=...)`,
+    which overrides the two-property default. So every real round went on fitting the dropped
+    property: job `25394869`, the first promotion, published a trained
+    `pocket_preorg.rotamer_entropy` beside the two live ids (asteer backlog 212).
+
+    **It survived the review that found the other four because it did not look like a
+    literal.** The names were resolved through item 36's naming contract --
+    `PROPERTY_FOR_METRIC[metric][0]` -- rather than spelled as bare strings. A contract lookup
+    over a hard-coded list is still a hard-coded list.
+
+    The mutation this must bite: re-listing the properties here, in any spelling.
+    """
+    from examples.impress.small_molecule_binding import preorg  # noqa: PLC0415
+    from examples.impress.small_molecule_binding import run_asd_surrogates_rome as asd  # noqa: PLC0415, E501
+
+    assert asd.PREORG_PROPERTIES == tuple(preorg.DEFAULT_PROPERTIES), (
+        "the runner must take Model B's properties from `preorg.DEFAULT_PROPERTIES`, so a "
+        "property leaves Model B in one edit rather than five"
+    )
+    assert "rotamer_entropy" not in asd.PREORG_PROPERTIES, (
+        "R2 dropped it as a trained target; a round that still fits it publishes a version "
+        "nothing serves and nothing promotes"
+    )
