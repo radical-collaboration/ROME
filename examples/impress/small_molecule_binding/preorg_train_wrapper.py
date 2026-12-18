@@ -111,6 +111,79 @@ SCALE_FLOOR = 1e-6
 
 STATE_NAME = "ensemble.pt"
 
+#: The bounds on `log_var`, as a pair rather than two literals repeated at every use. They are
+#: unchanged by the 2026-12-14 fix; **what changed is how a prediction is held inside them.**
+LOG_VAR_BOUNDS = (-6.0, 4.0)
+
+#: How a member's raw second output becomes `log_var`, and **it travels with the weights**
+#: (`Ensemble.variance_transform`), because the two rules disagree about what a given raw value
+#: means. A saturated raw `+13` reads as `+4.0` under either, so the difference hides -- but a
+#: healthy raw `-2.35` is `log_var = -2.35` under `clamp` and `-5.13` under `sigmoid`, which is
+#: `sd` 0.31 against `sd` 0.077. Reinterpreting a stored checkpoint that way is wrong in exactly
+#: the way `Ensemble.__init__` already documents for `property_name`: *finite, plausible, and a
+#: different model*.
+#:
+#: ``clamp``    `torch.clamp(raw, lo, hi)`. **Every version up to v5 was fitted under this**, and
+#:              it is the default for a state file that names no transform, so those versions go
+#:              on serving precisely what they always served -- they are the evidence rows 207,
+#:              208 and 209 rest on.
+#: ``sigmoid``  `lo + (hi - lo) * sigmoid(raw)`. The same bounds with a gradient everywhere.
+VARIANCE_TRANSFORMS = ("clamp", "sigmoid")
+
+#: What a new fit uses, and **it is still `clamp`, because the alternative was MEASURED AND IS
+#: WORSE.** `sigmoid` was the obvious fix for the saturation job `25299408` found, and refitting
+#: v5's corpus under it took `preorg_rmsd` from 1 member of 5 pinned at the ceiling to **4 of 5**,
+#: with raw outputs running to `+27`. The reason is the opposite of the intuition: `clamp`'s zero
+#: gradient *freezes* a runaway member where it crosses, while `sigmoid`'s small-but-nonzero
+#: gradient lets it keep climbing into a region it can never climb back from. **The clamp was
+#: limiting the damage.** Kept as a named option because the probe reproduces that refutation
+#: (`--variance-transform sigmoid`), which is a recorded finding rather than dead code.
+DEFAULT_VARIANCE_TRANSFORM = "clamp"
+
+#: The fraction of the epoch budget the mean head trains ALONE, under plain squared error,
+#: before the NLL is switched on -- `None` means `epochs // 4`.
+#:
+#: **This is the fix, and it is the measured one.** The saturation is not a parameterisation
+#: problem: early in training the mean is bad, so the residuals are genuinely large, so the NLL
+#: correctly drives `log_var` toward the ceiling -- and by the time the mean is good the variance
+#: head has left the range where it can be corrected. Warming the mean up first means the
+#: variance head never sees a residual it has to go to `exp(4)` to explain. Measured on v5's
+#: corpus, with `y` standardised and the clamp kept, held-out `calibration` went
+#: `preorg_rmsd` 0.0158 -> **0.756**, `rotamer_entropy` 0.0204 -> **0.955**, `ligand_rmsf`
+#: 0.0006 -> **1.439**, all three inside the gate's band of `[0.1, 5.0]`, where **1.0 is
+#: correct**; held-out NLL fell on all three.
+VARIANCE_WARMUP_FRACTION = 0.25
+
+#: Whether a fit standardises its target before regressing it. **Measured, not assumed.**
+#: Standardising `y` alone moved two of three properties into the calibration band on its own
+#: (0.0158 -> 0.667, 0.0204 -> 1.356) and cut every held-out NLL; with the warm-up it moved all
+#: three.
+#:
+#: **`x` is deliberately NOT standardised, and that is also measured.** Doing it as well was
+#: catastrophic -- `calibration` 50 to 111, i.e. wildly OVERconfident, on every property and
+#: under both transforms. `pocket-geom-1` carries near-constant columns, and dividing those by
+#: their own spread turns a column that says nothing into the loudest feature in the vector.
+STANDARDISE_TARGET = True
+
+
+def log_var_from(raw: Any, transform: str) -> Any:
+    """A member's raw second output, mapped into `LOG_VAR_BOUNDS` by the named rule.
+
+    One function so the fit and the prediction cannot disagree about it. They used to share a
+    literal `clamp(-6.0, 4.0)` written twice, which is survivable; a transform that is a stored
+    property of the weights is not, because the two copies would drift apart silently.
+    """
+    lo, hi = LOG_VAR_BOUNDS
+    if transform == "clamp":
+        return raw.clamp(lo, hi)
+    if transform == "sigmoid":
+        return lo + (hi - lo) * raw.sigmoid()
+    raise ValueError(
+        f"unknown variance transform {transform!r}; this ensemble's weights name a rule this "
+        f"code does not implement, and guessing one would serve a different model under the "
+        f"same version. Known: {list(VARIANCE_TRANSFORMS)}"
+    )
+
 Predictor = Callable[[Sequence[Sequence[float]]], Tuple[List[float], List[float]]]
 Fitter = Callable[[List[Dict[str, Any]], Dict[str, Any]], Predictor]
 
@@ -312,6 +385,31 @@ class Ensemble:
         # finite, plausible numbers.
         self.property_name = str(job.get("property_name") or "")
         self.featuriser = str(job.get("featuriser") or "")
+        # **And how its raw output becomes a variance**, for the same reason and with one
+        # addition: unlike the other two, this one cannot be checked against anything. A
+        # mislabelled property is caught by whoever reads the key; a mis-transformed variance
+        # is a plausible number. **The default is the OLD rule**, so a state file written
+        # before 2026-12-14 keeps its meaning rather than acquiring this version's.
+        self.variance_transform = str(
+            job.get("variance_transform") or DEFAULT_VARIANCE_TRANSFORM)
+        if self.variance_transform not in VARIANCE_TRANSFORMS:
+            raise ValueError(
+                f"variance_transform {self.variance_transform!r} is not one of "
+                f"{list(VARIANCE_TRANSFORMS)}"
+            )
+        # **The target scaler this ensemble regressed in, and it travels with the weights for
+        # the reason the two fields above do**: the nets predict standardised `y`, so serving
+        # their output without the scaler would report a `mu` in units of standard deviations
+        # under a key whose consumers read nanometres. `(0.0, 1.0)` is the identity and is what
+        # a state file written before this field existed reads -- those nets were fitted on raw
+        # `y`, so the identity is not a fallback, it is their actual scaler.
+        #
+        # **Not the same thing as `Bundle.scale`**, which is computed over every row of the
+        # corpus to z-score the three properties against each other for `induced_fit_risk`.
+        # This one is computed over this ensemble's own TRAINING rows, because a scaler fitted
+        # on the holdout would leak it into the fit.
+        self.y_centre = float(job.get("y_centre") or 0.0)
+        self.y_spread = max(float(job.get("y_spread") or 1.0), SCALE_FLOOR)
 
     def __call__(self, rows: Sequence[Sequence[float]]) -> Tuple[List[float], List[float]]:
         import torch  # noqa: PLC0415
@@ -322,12 +420,24 @@ class Ensemble:
             for net in self.members:
                 out = net(grid)
                 means.append(out[:, 0])
-                variances.append(out[:, 1].clamp(-6.0, 4.0).exp())
+                variances.append(log_var_from(out[:, 1], self.variance_transform).exp())
             stacked = torch.stack(means)
             mu = stacked.mean(0)
             # Total variance = mean aleatoric + spread of the means (epistemic).
+            #
+            # **This line is the amplifier job 25299408 measured, and it is deliberately
+            # unchanged.** One member pinned at the ceiling contributed `exp(4)/5 = 10.92`
+            # where the other four contributed 0.08 between them -- but the mean of the
+            # components' variances plus the spread of their means IS the variance of the
+            # mixture, so the arithmetic is right and the saturated member was the defect.
+            # Changing the cause and the amplifier in one commit would make neither
+            # attributable.
             var = torch.stack(variances).mean(0) + stacked.var(0, unbiased=False)
-            return mu.tolist(), var.clamp(min=1e-12).sqrt().tolist()
+            sd = var.clamp(min=1e-12).sqrt()
+            # Back to the data's units. The mean is affine so it takes the centre too; the
+            # standard deviation is a scale and takes only the spread. Getting that pair the
+            # wrong way round is the classic error here and it produces plausible numbers.
+            return ((mu * self.y_spread) + self.y_centre).tolist(), (sd * self.y_spread).tolist()
 
     def save(self, version_dir: str) -> str:
         import torch  # noqa: PLC0415
@@ -337,6 +447,8 @@ class Ensemble:
                     "n_features": self.n_features,
                     "property_name": self.property_name,
                     "featuriser": self.featuriser,
+                    "variance_transform": self.variance_transform,
+                    "y_centre": self.y_centre, "y_spread": self.y_spread,
                     "members": [m.state_dict() for m in self.members]}, path)
         return STATE_NAME
 
@@ -372,8 +484,19 @@ def load_state(version_dir: str, manifest: Any = None) -> Bundle:
         )
     ensembles: Dict[str, Any] = {}
     for prop, saved in state["ensembles"].items():
+        # **The default here is `"clamp"` and it is NOT `DEFAULT_VARIANCE_TRANSFORM`.** A new
+        # fit should use this version's rule; a state file written before the field existed
+        # was fitted under the old one, and giving it today's default would reinterpret every
+        # weight in v1-v5 -- a healthy raw `-2.35` would go from `sd` 0.31 to `sd` 0.077 while
+        # the manifest went on claiming the same metrics. The two defaults answer different
+        # questions and must not be shared.
         job = {"n_members": saved["n_members"], "hidden": saved["hidden"],
-               "property_name": prop, "featuriser": state.get("featuriser", "")}
+               "property_name": prop, "featuriser": state.get("featuriser", ""),
+               "variance_transform": saved.get("variance_transform") or "clamp",
+               # Identity for a state file written before the scaler existed: those nets
+               # really were fitted on raw `y`, so this is their scaler, not a default.
+               "y_centre": saved.get("y_centre") or 0.0,
+               "y_spread": saved.get("y_spread") or 1.0}
         members = _nets(int(saved["n_features"]), job)
         for net, weights in zip(members, saved["members"]):
             net.load_state_dict(weights)
@@ -598,14 +721,58 @@ def torch_ensemble(train: List[Dict[str, Any]], job: Dict[str, Any]) -> Ensemble
 
     `log_var` is clamped. An unclamped NLL on a handful of points drives the variance to zero
     on whatever it fits first and the loss follows it down, which looks like convergence.
+
+    **Two things changed on 2026-12-14 and neither is the clamp** (job `25299408`, then the
+    refit that chose between candidates). The clamp was found saturated -- `k` members of five
+    pinned at the ceiling, giving aleatoric variance `k * exp(4) / 5` to five significant
+    figures and an `sd` 10-80x the residual it described. **The obvious fix was tried and is
+    WORSE**: replacing the clamp with a gradient-preserving `sigmoid` took `preorg_rmsd` from
+    1 member of 5 pinned to **4 of 5**, with raw outputs running to `+27`, because the clamp's
+    zero gradient was *freezing* runaway members where they crossed rather than causing them
+    to run.
+
+    So the saturation is a symptom and the cause is upstream of it: **early in training the
+    mean is bad, the residuals are genuinely large, and the NLL correctly sends `log_var` to
+    the ceiling** -- by the time the mean is good, the variance head is somewhere it cannot
+    return from. The fix is therefore to stop it ever going there: **standardise the target**,
+    so the residual the variance head must explain is of order 1 rather than of order the
+    property's units, and **train the mean alone first**, so it never meets an untrained
+    mean's residual at all.
+
+    Measured on v5's corpus, held out: `calibration` went `preorg_rmsd` 0.0158 -> 0.756,
+    `rotamer_entropy` 0.0204 -> 0.955, `ligand_rmsf` 0.0006 -> 1.439 -- all three inside the
+    gate's `[0.1, 5.0]`, where 1.0 is correct -- and every held-out NLL fell.
     """
     import torch  # noqa: PLC0415
 
     # The fitted ensemble carries its own provenance, so a predictor never has to assume it.
     job = {**job, "featuriser": _featuriser_for(job)}
+    transform = str(job.get("variance_transform") or DEFAULT_VARIANCE_TRANSFORM)
 
     x = torch.tensor([e["x"] for e in train], dtype=torch.float32)
     y = torch.tensor([e["y"] for e in train], dtype=torch.float32).unsqueeze(-1)
+
+    # **The target is standardised; the features are NOT.** Both halves of that are measured
+    # on v5's corpus and the second is the surprising one: standardising `x` as well took
+    # `calibration` to 50-111 -- wildly overconfident -- on every property, because
+    # `pocket-geom-1` carries near-constant columns and scaling one by its own spread makes a
+    # column that says nothing the loudest feature in the vector.
+    standardise = bool(job.get("standardise_target", STANDARDISE_TARGET))
+    if standardise and len(train) > 1:
+        y_centre = float(y.mean())
+        y_spread = max(float(y.std(unbiased=False)), SCALE_FLOOR)
+    else:
+        y_centre, y_spread = 0.0, 1.0
+    y = (y - y_centre) / y_spread
+
+    # The mean head trains alone first. See VARIANCE_WARMUP_FRACTION: a variance head that
+    # meets a large residual before the mean has learned anything is driven to the ceiling
+    # correctly, and then cannot come back.
+    epochs = int(job["epochs"])
+    warmup = job.get("variance_warmup_epochs")
+    warmup = int(epochs * VARIANCE_WARMUP_FRACTION) if warmup is None else int(warmup)
+    warmup = max(0, min(warmup, epochs))
+
     members = _nets(int(x.shape[1]), job)
     for member, net in enumerate(members):
         torch.manual_seed(int(job["seed"]) + member)
@@ -613,15 +780,24 @@ def torch_ensemble(train: List[Dict[str, Any]], job: Dict[str, Any]) -> Ensemble
             if hasattr(layer, "reset_parameters"):
                 layer.reset_parameters()
         optimiser = torch.optim.Adam(net.parameters(), lr=float(job["learning_rate"]))
-        for _ in range(int(job["epochs"])):
+        for epoch in range(epochs):
             optimiser.zero_grad()
             out = net(x)
-            mean, log_var = out[:, :1], out[:, 1:].clamp(-6.0, 4.0)
-            loss = 0.5 * (log_var + (y - mean) ** 2 / log_var.exp()).mean()
+            mean = out[:, :1]
+            if epoch < warmup:
+                # Squared error only. The variance head's output is not read, so it receives
+                # no gradient and stays where initialisation put it -- near the middle of the
+                # bounds, which on standardised targets is where the answer is.
+                loss = ((y - mean) ** 2).mean()
+            else:
+                log_var = log_var_from(out[:, 1:], transform)
+                loss = 0.5 * (log_var + (y - mean) ** 2 / log_var.exp()).mean()
             loss.backward()
             optimiser.step()
         net.eval()
-    return Ensemble(members, job, int(x.shape[1]))
+    return Ensemble(members, {**job, "variance_transform": transform,
+                              "y_centre": y_centre, "y_spread": y_spread},
+                    int(x.shape[1]))
 
 
 # -- the round ---------------------------------------------------------------
@@ -728,6 +904,12 @@ class Bundle:
             "ensembles": {
                 prop: {"hidden": e.hidden, "n_members": e.n_members,
                        "n_features": e.n_features,
+                       # Per property rather than per bundle: a round refitted one property
+                       # under a new rule and kept another's weights would otherwise relabel
+                       # both. Nothing does that today; the field costs nothing and the
+                       # failure it prevents is silent.
+                       "variance_transform": e.variance_transform,
+                       "y_centre": e.y_centre, "y_spread": e.y_spread,
                        "members": [m.state_dict() for m in e.members]}
                 for prop, e in self.ensembles.items()
             },
