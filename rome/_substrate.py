@@ -52,14 +52,19 @@ test -- can say so out loud rather than infer it.
 from __future__ import annotations
 
 import os
+import pickle
+import queue
 import threading
 from typing import Any, Dict, MutableMapping
 
 __all__ = [
     "DDict",
     "Event",
+    "allocate_queue",
     "allocate_store",
     "dragon_importable",
+    "queue_depth",
+    "queue_handle",
     "require_dragon",
     "store_summary",
     "using_dragon",
@@ -133,6 +138,13 @@ _EVENT_CLASS = None
 try:  # the CLASS being importable is a separate question from a runtime being up
     from dragon.data.ddict import DDict as _DDICT_CLASS  # type: ignore[no-redef]
     from dragon.native.event import Event as _EVENT_CLASS  # type: ignore[no-redef]
+except ImportError:
+    pass
+
+_QUEUE_CLASS = None
+
+try:  # separately, so a Dragon without a native Queue still gets its DDict and Event
+    from dragon.native.queue import Queue as _QUEUE_CLASS  # type: ignore[no-redef]
 except ImportError:
     pass
 
@@ -210,6 +222,61 @@ def allocate_store(**ddict_kwargs: Any) -> MutableMapping:
         if _runtime_active():
             raise
         return {}
+
+
+def allocate_queue(maxsize: int) -> Any:
+    """A new FIFO queue: a Dragon native ``Queue`` under a runtime, else a stdlib ``queue.Queue``.
+
+    **Why a queue exists here at all** (asteer row 183, episode
+    ``2026-12-14-stream-request-queue``): a stream's requests used to be keys in a dictionary
+    that the server *scanned*, and job ``25255249`` measured that scan -- ``DDict.keys()``,
+    the one operation that needs an answer from every manager -- not returning for 30.8 min
+    inside the server's own ``claim``. A queue hands the server the next request without
+    asking every manager anything.
+
+    The two are interchangeable for the calls ROME makes -- ``put(item, timeout=)``,
+    ``get_nowait()``, both raising ``queue.Full`` / ``queue.Empty`` -- and differ in what
+    :func:`queue_depth` and :func:`queue_handle` must do about them. The switch is the
+    runtime, not importability, for the reason :data:`Event` gives.
+    """
+    if _QUEUE_CLASS is not None and _runtime_active():
+        return _QUEUE_CLASS(maxsize=maxsize)
+    return queue.Queue(maxsize=maxsize)
+
+
+def queue_depth(q: Any) -> int:
+    """How many items ``q`` holds. **Approximate on Dragon**: ``Queue.size()`` reads the
+    channel's message count and Dragon documents it as *"may not be reliable"*."""
+    size = getattr(q, "size", None)
+    return int(size() if callable(size) else q.qsize())
+
+
+def queue_handle(q: Any) -> Any:
+    """A handle on ``q`` owned by the calling thread.
+
+    A Dragon object that multiplexes an FLI is not safe to share between threads -- measured
+    for ``DDict`` and documented at :func:`rome.utils.thread_handle` -- and a native ``Queue``
+    multiplexes one too. ``Queue.attach`` is no answer: it builds a handle with no main
+    channel, so ``size()`` on it fails. A pickle round trip is Dragon's own cross-process
+    route (``__getstate__`` / ``__setstate__``), and it yields a full, refcounted handle with
+    its own FLI attachment, so that is what each thread gets, once, cached.
+
+    A stdlib ``queue.Queue`` is already thread-safe and does not pickle, so it is returned
+    unchanged.
+    """
+    if isinstance(q, queue.Queue):
+        return q
+    cache = getattr(_queue_local, "handles", None)
+    if cache is None:
+        cache = _queue_local.handles = {}
+    entry = cache.get(id(q))
+    # The original is kept beside its handle so its id cannot be recycled under the cache.
+    if entry is None or entry[0] is not q:
+        entry = cache[id(q)] = (q, pickle.loads(pickle.dumps(q)))
+    return entry[1]
+
+
+_queue_local = threading.local()
 
 
 def require_dragon(what: str) -> None:

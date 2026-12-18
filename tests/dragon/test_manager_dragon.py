@@ -89,14 +89,17 @@ async def settle(predicate, timeout=60.0, interval=0.25):
 async def run():
     from dragon.data.ddict import DDict
     from radical.asyncflow import WorkflowEngine
-    from rhapsody.backends import DragonExecutionBackendV3
+    # rhapsody 0.8.0 (the VE since 2026-12-09, asteer row 171) exports no
+    # `DragonExecutionBackendV3`; this script still imported it and died before any ROME
+    # code ran (job 25266453). Constructed exactly as production constructs it --
+    # `run_asd_surrogates_rome.py` and AuCaM's `manager.py` both call
+    # `await DragonExecutionBackend()` with no arguments -- so this tests what ships.
+    from rhapsody.backends import DragonExecutionBackend
 
     import rome
     from rome.dummy import DummyTrainer, dummy_infer, dummy_load
 
-    backend = await DragonExecutionBackendV3(
-        {"results_ddict_mem": int(os.environ.get("ROME_RESULTS_MEM", 512 * 1024 ** 2))}
-    )
+    backend = await DragonExecutionBackend()
     flow = await WorkflowEngine.create(backend=backend)
 
     # Shared with a "host workflow" key, to prove ROME stays in its namespace.
