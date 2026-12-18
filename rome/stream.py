@@ -27,7 +27,11 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import os
+import socket
+import sys
+import threading
 import time
 import traceback
 import uuid
@@ -216,6 +220,13 @@ class StreamConfig:
     ddict_kwargs : dict, optional
         Passed to ``DDict(...)`` when the manager allocates the group's
         dictionary. Defaults to :data:`DEFAULT_STREAM_DDICT_KWARGS`.
+    state_path : str, optional
+        Prefix of a per-task heartbeat file the task's own process writes
+        (:class:`StreamHeartbeat`): ``<state_path>.<name>.<index>.json``, the
+        loop's current step and its age, plus the loop thread's stack once a
+        step has been stuck for :data:`HEARTBEAT_STUCK_S`. Carried in the
+        pickled config, not the environment, because the task runs in a
+        process the driver does not start. ``None`` writes nothing.
     output_ttl : float, optional
         Seconds after which this task pops, by key, an output record it wrote
         that nobody has collected. ``None`` (the default) never reaps, which is
@@ -247,6 +258,7 @@ class StreamConfig:
     ddict: Any = None
     ddict_kwargs: Optional[Dict[str, Any]] = None
     output_ttl: Optional[float] = None
+    state_path: Optional[str] = None
 
     def validate(self) -> None:
         if self.stream_func is None and self.process_func is None:
@@ -349,6 +361,9 @@ class StreamTask:
         self._emitted: "OrderedDict[str, float]" = OrderedDict()
         #: Orphans this task has popped, for the record (asteer row 198, criterion 5).
         self.reaped = 0
+        #: This process's :class:`StreamHeartbeat`, or ``None``; set by
+        #: :func:`run_stream_task` inside the task's process, never pickled.
+        self.heartbeat: Optional["StreamHeartbeat"] = None
         self.status = StreamStatus.NOT_STARTED
 
     # -- crossing a process boundary ----------------------------------------
@@ -363,9 +378,13 @@ class StreamTask:
     #: body picklable whenever the backend gets round to it.
     _DRIVER_ONLY = ("task_fut",)
 
+    #: Attributes local to whichever process holds them: the heartbeat owns a
+    #: thread, which does not pickle and would mean nothing in another process.
+    _PROCESS_LOCAL = ("heartbeat",)
+
     def __getstate__(self) -> Dict[str, Any]:
         state = dict(self.__dict__)
-        for name in self._DRIVER_ONLY:
+        for name in self._DRIVER_ONLY + self._PROCESS_LOCAL:
             state[name] = None
         return state
 
@@ -386,6 +405,9 @@ class StreamTask:
 
     @status.setter
     def status(self, value: StreamStatus) -> None:
+        # A process-local copy FIRST, so the heartbeat's writer can report the
+        # status without a dictionary read -- and still has it if this write hangs.
+        self._status_local = value
         # Stored by name: enum members do not survive every serializer, names do.
         self.ddict[self._status_key] = value.name
 
@@ -899,10 +921,148 @@ class Stream:
 # rather than an error.
 # ---------------------------------------------------------------------------
 
+#: Seconds between heartbeat writes. The loop polls every ``poll_interval``
+#: (0.1 s by default), so it only ASSIGNS its step in memory; a writer thread
+#: puts that on disk at this cadence -- one small file per task every 5 s,
+#: never one per loop iteration on a shared filesystem.
+HEARTBEAT_INTERVAL_S = 5.0
+
+#: A step older than this gets the loop thread's stack written, once per stuck
+#: step. Below the design client's 110 s deadline, so a stall that will be
+#: refused has a stack on disk before the first refusal (asteer Q3b).
+HEARTBEAT_STUCK_S = 60.0
+
+
+class StreamHeartbeat:
+    """What a stream task's loop is doing, reported by its own process (asteer Q3b).
+
+    Job ``25249809``: the ``pocket_preorg`` stream stopped answering at 28.4
+    min with **zero failed reads** by its clients -- the stall was in the server
+    producing answers, and nothing in the server said where. Two candidates
+    were named and neither shown: :meth:`StreamTask.claim`'s ``keys()`` scan
+    (the operation 25179321 showed hanging) and its ``pop(key, _MISSING)``
+    raising on an absent key. **This distinguishes them without fixing either**:
+    a hung scan reads ``step: claim`` with a growing age and a stack inside
+    ``_keys``; a raise reads ``status: failed`` with the exception; a process
+    that died reads a stale ``at``.
+
+    **The writer is a separate daemon thread that touches neither the dictionary
+    nor the event loop** -- a diagnostic that runs on the loop it reports on
+    becomes part of what it measures (asteer rows 166, 148, 176). The loop's own
+    cost is a tuple assignment per step. Never raises into the loop.
+    """
+
+    def __init__(self, task: "StreamTask", path: str, *,
+                 interval: Optional[float] = None,
+                 stuck_s: Optional[float] = None) -> None:
+        self.task = task
+        self.path = path
+        self.stack_path = path[:-5] + ".stack.txt" if path.endswith(".json") else path + ".stack.txt"
+        # The module constants are read at CALL time, so a test (or a campaign) can set them.
+        self.interval = float(HEARTBEAT_INTERVAL_S if interval is None else interval)
+        self.stuck_s = float(HEARTBEAT_STUCK_S if stuck_s is None else stuck_s)
+        self._step: Tuple[str, float] = ("start", time.monotonic())
+        self._loop_ident: Optional[int] = None
+        self._dumped_for: Optional[float] = None
+        self.loops = 0
+        self.claimed = 0
+        self.emitted = 0
+        self.last_emit_mono: Optional[float] = None
+        self.failed: Optional[str] = None
+        self.stacks = 0
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    # -- called from the loop: assignments only -------------------------------
+    def step(self, name: str) -> None:
+        if self._loop_ident is None:
+            self._loop_ident = threading.get_ident()
+        self._step = (name, time.monotonic())
+
+    def emitted_one(self) -> None:
+        self.emitted += 1
+        self.last_emit_mono = time.monotonic()
+
+    # -- the writer ------------------------------------------------------------
+    def start(self) -> "StreamHeartbeat":
+        self._thread = threading.Thread(target=self._run, daemon=True,
+                                        name=f"rome-heartbeat-{self.task.config.name}-{self.task.index}")
+        self._thread.start()
+        return self
+
+    def stop(self, failed: Optional[BaseException] = None) -> None:
+        if failed is not None:
+            self.failed = f"{type(failed).__name__}: {failed}"
+        self._stop.set()
+        self.write()              # the final state, whatever it is
+
+    def _run(self) -> None:
+        while not self._stop.wait(self.interval):
+            self.write()
+
+    def snapshot(self) -> Dict[str, Any]:
+        name, started = self._step
+        now, wall = time.monotonic(), time.time()
+        status = getattr(self.task, "_status_local", None)
+        return {
+            "stream": self.task.config.name, "index": self.task.index,
+            "pid": os.getpid(), "host": socket.gethostname(),
+            "status": status.name if isinstance(status, Enum) else status,
+            "step": name, "step_age_s": round(now - started, 3),
+            "step_started_at": round(wall - (now - started), 3),
+            "loops": self.loops, "claimed": self.claimed, "emitted": self.emitted,
+            "reaped": getattr(self.task, "reaped", 0),
+            "last_emit_at": (round(wall - (now - self.last_emit_mono), 3)
+                             if self.last_emit_mono is not None else None),
+            "failed": self.failed, "stacks": self.stacks,
+            "at": round(wall, 3), "interval_s": self.interval,
+        }
+
+    def write(self) -> None:
+        try:
+            snap = self.snapshot()
+            if (snap["step_age_s"] >= self.stuck_s and snap["step"] != "sleep"
+                    and self._dumped_for != self._step[1]):
+                self._dump_stack(snap)
+                snap["stacks"] = self.stacks
+            tmp = f"{self.path}.{os.getpid()}.tmp"
+            with open(tmp, "w") as fh:
+                fh.write(json.dumps(snap, separators=(", ", ": ")) + "\n")
+            os.replace(tmp, self.path)
+        except Exception as exc:  # noqa: BLE001 - an instrument must not fail what it watches
+            log.warning("stream heartbeat: could not write %s: %s", self.path, exc)
+
+    def _dump_stack(self, snap: Dict[str, Any]) -> None:
+        """Append the loop thread's stack, once per stuck step."""
+        self._dumped_for = self._step[1]
+        frame = sys._current_frames().get(self._loop_ident) if self._loop_ident else None
+        stack = "".join(traceback.format_stack(frame)) if frame is not None else "<loop thread not found>\n"
+        self.stacks += 1
+        with open(self.stack_path, "a") as fh:
+            fh.write(f"=== {time.strftime('%Y-%m-%dT%H:%M:%S%z')} stream={snap['stream']} "
+                     f"index={snap['index']} pid={snap['pid']} step={snap['step']} "
+                     f"age={snap['step_age_s']:.1f}s\n{stack}\n")
+        log.warning("stream '%s' #%d: step '%s' stuck %.0fs; stack written to %s (asteer Q3b)",
+                    snap["stream"], snap["index"], snap["step"], snap["step_age_s"],
+                    self.stack_path)
+
+
+def _heartbeat_for(task: "StreamTask") -> Optional[StreamHeartbeat]:
+    prefix = getattr(task.config, "state_path", None)
+    if not prefix:
+        return None
+    try:
+        return StreamHeartbeat(task, f"{prefix}.{task.config.name}.{task.index}.json").start()
+    except Exception as exc:  # noqa: BLE001
+        log.warning("stream heartbeat not started: %s", exc)
+        return None
+
+
 async def run_stream_task(task: "StreamTask") -> None:
     """The persistent loop: load a model, then process until told to stop."""
     ctx = StreamContext(task)
     config = task.config
+    task.heartbeat = _heartbeat_for(task)
     try:
         initial_path = config.model_path or task.root.get(MODEL_PATH_KEY)
         if config.load_func is not None and initial_path is not None:
@@ -919,24 +1079,41 @@ async def run_stream_task(task: "StreamTask") -> None:
             await _managed_loop(task, ctx)
     except asyncio.CancelledError:
         task.status = StreamStatus.STOPPED
+        if task.heartbeat:
+            task.heartbeat.stop()
         raise
-    except Exception:  # noqa: BLE001 - status carries the failure
+    except Exception as exc:  # noqa: BLE001 - status carries the failure
         task.status = StreamStatus.FAILED
         traceback.print_exc()
+        if task.heartbeat:
+            task.heartbeat.stop(exc)
         raise
     else:
         task.status = StreamStatus.STOPPED
+        if task.heartbeat:
+            task.heartbeat.stop()
 
 
 async def _managed_loop(task: "StreamTask", ctx: StreamContext) -> None:
     config = task.config
+    hb = getattr(task, "heartbeat", None)
+    mark = hb.step if hb else (lambda _name: None)
     while not task.stop_event.is_set():
+        if hb:
+            hb.loops += 1
+        mark("reload")
         task.maybe_reload(ctx)
+        mark("claim")
         batch = task.claim(config.batch_size)
         if not batch:
+            mark("reap")
             task.reap_outputs()
+            mark("sleep")
             await asyncio.sleep(config.poll_interval)
             continue
+        if hb:
+            hb.claimed += len(batch)
+        mark("process")
         await _process_batch(task, ctx, batch)
 
     if config.drain_on_stop:
@@ -966,8 +1143,13 @@ async def _process_batch(task: "StreamTask", ctx: StreamContext,
             task.emit(rid, {"error": repr(exc)})
         return
 
+    hb = getattr(task, "heartbeat", None)
+    if hb:
+        hb.step("emit")
     for rid, result in zip(request_ids, _align(results, len(request_ids))):
         task.emit(rid, result)
+        if hb:
+            hb.emitted_one()
 
 
 # ---------------------------------------------------------------------------

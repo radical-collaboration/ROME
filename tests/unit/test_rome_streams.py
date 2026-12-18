@@ -727,3 +727,14 @@ def test_the_surrogate_streams_reap_what_nobody_collected_well_after_the_clients
     config = preorg_stream(_build, registry_root=str(tmp_path))
     assert config.output_ttl == SURROGATE_OUTPUT_TTL_S
     assert SURROGATE_OUTPUT_TTL_S > 2 * (110.0 + 30.0)
+
+
+def test_the_surrogate_stream_takes_its_heartbeat_path_from_the_driver_env(monkeypatch, tmp_path):
+    """asteer Q3b: read in the driver, carried in the pickled config; unset writes nothing."""
+    from examples.impress.small_molecule_binding import streams as sm
+
+    monkeypatch.setenv(sm.STREAM_STATE_ENV, str(tmp_path / "s"))
+    assert surrogate_stream(MODEL_B, _build, registry_root=str(tmp_path)).state_path == \
+        str(tmp_path / "s")
+    monkeypatch.delenv(sm.STREAM_STATE_ENV)
+    assert surrogate_stream(MODEL_B, _build, registry_root=str(tmp_path)).state_path is None
