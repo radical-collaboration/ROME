@@ -1062,10 +1062,7 @@ def run_round(job: Dict[str, Any], *, fit: Optional[Fitter] = None) -> str:
     # versions remove the ambiguity at its source instead of guarding it, so `_worst_of` is
     # DELETED rather than taught a mode.
     reports = {prop: evaluate(rows, job, fitter) for prop, rows in by_property.items()}
-    report = dict(reports[properties[0]]) if len(properties) == 1 else _merged_shape(reports,
-                                                                                    properties)
 
-    weights = "none"
     fitted: Dict[str, Any] = {}
     scale: Dict[str, Any] = {}
     for prop, rows in by_property.items():
@@ -1076,43 +1073,31 @@ def run_round(job: Dict[str, Any], *, fit: Optional[Fitter] = None) -> str:
         centre = sum(ys) / len(ys)
         spread = math.sqrt(sum((y - centre) ** 2 for y in ys) / len(ys))
         scale[prop] = (centre, spread)
-    if len(fitted) == len(properties) and all(hasattr(m, "save") for m in fitted.values()):
-        bundle = Bundle(fitted, scale, featuriser=_featuriser_name(job))
-        os.makedirs(_version_dir(job), exist_ok=True)
-        weights = bundle.save(_version_dir(job))
-    elif fitted:
-        # Partial is not a version. Two properties served and a third absent would fail
-        # `metrics_reported` -- an integrity failure by the toolkit's own rule -- while the
-        # manifest looked complete, so the round publishes metrics and no weights instead.
-        report["reason"] = (
-            (report.get("reason") or "")
-            + f" Fitted {sorted(fitted)} of {properties}; a partial bundle is not published, "
-            "because `metrics_reported` requires all four keys and a version missing one "
-            "would be an integrity failure wearing a complete manifest."
-        ).strip()
-        report["validated"] = False
-    report["weights"] = weights
-    report["per_property"] = reports
+    report: Dict[str, Any] = {"per_property": reports}
     elapsed = time.process_time() - started
 
-    version = _publish(job, report, elapsed)
-
-    # **R2b commit 1: one version per property, under its own id.** The merged version above is
-    # still published and is still what `preorg_score` reads -- serving moves in commit 2 -- so
-    # the loop is unchanged while the gate starts judging each property on its own evidence.
-    # **The transitional duplication is deliberate**: for one commit the same fit is published
-    # under three ids, which is the price of changing the gate without stopping serving.
+    # **R2b commit 1 published one version per property AND kept the merged one, on purpose and
+    # for one commit.** The comment that stood here said so: *"the merged version above is still
+    # published and is still what `preorg_score` reads -- serving moves in commit 2"*, and called
+    # the duplication *"the price of changing the gate without stopping serving"*.
+    #
+    # **Commit 2 moved serving and the duplication stayed**, so every round since has published a
+    # merged `pocket_preorg` that nothing reads, nothing promotes and nothing serves -- visible in
+    # job `25394869`'s registry, the first promotion, as a fourth directory beside the two live
+    # ids (asteer backlog 212). **Retired here, with the merged bundle, `_merged_shape` and the
+    # partial-bundle branch that guarded it.**
+    #
+    # **The partial case needs no guard now, which is why its branch is gone rather than moved.**
+    # It existed because a merged bundle serving two properties of three would pass
+    # `metrics_reported` while a third never fitted -- `Bundle`'s own objection. A per-property
+    # version answers that at the source: the loop below skips a property that did not fit, and a
+    # property with no version is simply not served.
     per_property: Dict[str, int] = {}
     for prop in properties:
-        if prop not in fitted or not hasattr(fitted[prop], "save"):
-            # **No weights, so no version.** A property that did not fit simply has none,
-            # which is how per-property versions answer `Bundle`'s partial-artifact
-            # objection -- there is no partially-complete artifact to misread.
-            #
-            # The `save` guard mirrors the merged path's: a fitter may return something that
-            # cannot be written (the tests use one), and publishing a manifest that claims
-            # `weights=ensemble.pt` over a directory without one is precisely the integrity
-            # failure this commit exists to fix.
+        if prop not in fitted:
+            # **Did not fit, so no version.** That is how per-property versions answer
+            # `Bundle`'s partial-artifact objection: there is no partially-complete artifact
+            # to misread, because a property with nothing to show simply has no version.
             continue
         prop_id = f"{job['model_id']}.{prop}"
         prop_job = {**job, "properties": [prop], "model_id": prop_id}
@@ -1123,13 +1108,47 @@ def run_round(job: Dict[str, Any], *, fit: Optional[Fitter] = None) -> str:
         # and that property's scale, which is what lets it serve its own z-score.
         prop_dir = _version_dir(prop_job)
         os.makedirs(prop_dir, exist_ok=True)
-        prop_weights = Bundle({prop: fitted[prop]}, {prop: scale[prop]},
-                              featuriser=_featuriser_name(job)).save(prop_dir)
+        # **FITTED BUT UNSAVEABLE IS NOT THE SAME AS NEVER FITTED, and this loop used to treat
+        # them alike** -- a `continue` on `not hasattr(fitted[prop], "save")` beside the one
+        # above. It went unnoticed while the merged `_publish` ran unconditionally before this
+        # loop and recorded exactly this case as `weights=none`; retiring that publication
+        # (asteer backlog 212) left a round with an unsaveable fitter publishing NOTHING, so
+        # held-out metrics the gate exists to read vanished and a round that fitted looked
+        # like a round that never ran. Fifteen tests named it at once.
+        #
+        # **The integrity rule is kept where it belongs**: a manifest must never claim
+        # `weights=ensemble.pt` over a directory without one, so `weights` records what is
+        # actually there. A version with metrics and no weights is a real and useful thing --
+        # the gate reads it and refuses it on its own evidence, which is what
+        # `insufficient_evidence` is for.
+        if hasattr(fitted[prop], "save"):
+            prop_weights = Bundle({prop: fitted[prop]}, {prop: scale[prop]},
+                                  featuriser=_featuriser_name(job)).save(prop_dir)
+        else:
+            prop_weights = "none"
         prop_report = {**reports[prop], "weights": prop_weights,
                        "per_property": {prop: reports[prop]}}
         per_property[prop_id] = _publish(
             prop_job, prop_report, elapsed, model_id=prop_id, trained_on=prop)
     report["per_property_versions"] = per_property
+
+    # **The round's version number, now that no merged version decides one.** The highest
+    # version any property published, or 0 when nothing did.
+    #
+    # **Both readers of this number were checked before the merged publish was removed**, rather
+    # than assumed, because a completion signal whose meaning changes silently is worse than one
+    # that is missing:
+    #
+    # * `TRAIN_COMPLETE_MARKER`'s CONTENTS are never read. `rome/trainer.py`'s `_await_round`
+    #   takes it as `done_path` and polls for its existence, and its docstring is explicit that
+    #   *"the wrapper writes the marker only after the checkpoint is safely on disk, so its
+    #   existence IS completion"*. The file must still appear, and last, which is why this is
+    #   written exactly where it was.
+    # * `metrics.json`'s `version` is read by no production code. The one reader,
+    #   `probes/r2_round.py`, deliberately does not use it -- its own comment says to read the
+    #   version *"off the registry rather than out of `metrics.json`"*, because `_publish`
+    #   decides it and asking what decided is one fewer assumption.
+    version = max(per_property.values(), default=0)
 
     with open(os.path.join(output_dir, "metrics.json"), "w") as fh:
         json.dump({**report, "version": version,
@@ -1138,38 +1157,6 @@ def run_round(job: Dict[str, Any], *, fit: Optional[Fitter] = None) -> str:
     with open(os.path.join(output_dir, TRAIN_COMPLETE_MARKER), "w") as fh:
         fh.write(str(version))
     return output_dir
-
-
-def _merged_shape(reports: Dict[str, Dict[str, Any]], order: Sequence[str]) -> Dict[str, Any]:
-    """One report from several: the **most conservative** value of each field.
-
-    **This was `_worst_of`, and R2b retired what it was FOR.** Nothing is gated on its output
-    any more -- the gate reads the per-property versions. It survives only to keep the legacy
-    merged version's manifest the shape it has always been, for the one commit before serving
-    moves, and goes with it. **Do not gate anything on this.**
-
-    Worst and not mean, for the reason the loop above gives: a mean would let a strong
-    regression carry a weak one past the gate, and the three keys are read separately by
-    clients who have no way to know which one the number came from. So the NLL is the highest,
-    the calibration the furthest from 1, `logo_r2` the lowest, the counts the smallest, and
-    `validated` is an AND -- a version is validated when every property it serves is.
-    """
-    out: Dict[str, Any] = dict(reports[order[0]])
-    for prop in order[1:]:
-        other = reports[prop]
-        for key, pick in (("nll", max), ("logo_r2", min),
-                          ("holdout_n", min), ("n_groups", min), ("n_holdout_groups", min)):
-            a, b = out.get(key), other.get(key)
-            out[key] = b if a is None else (a if b is None else pick(a, b))
-        # Calibration is a mean squared z-score, so 1.0 is right and either side is wrong:
-        # the worst is the one furthest from it, which neither max nor min expresses.
-        a, b = out.get("calibration"), other.get("calibration")
-        if a is None or (b is not None and abs(b - 1.0) > abs(a - 1.0)):
-            out["calibration"] = b
-        out["validated"] = bool(out.get("validated")) and bool(other.get("validated"))
-    reasons = [f"{p}: {reports[p]['reason']}" for p in order if reports[p].get("reason")]
-    out["reason"] = " | ".join(reasons)
-    return out
 
 
 def _featuriser_name(job: Dict[str, Any]) -> str:
