@@ -1,6 +1,7 @@
 """Stream manager: persistent inference/reward tasks and weight hot-swapping."""
 
 import asyncio
+import time
 
 import pytest
 
@@ -586,3 +587,73 @@ def test_a_replica_publishes_the_depth_it_saw_and_nobody_else_counts(namespace):
 
     assert len(task.claim(limit=2)) == 1
     assert task.pending == 0
+
+
+# -- point pops and the orphan reaper (asteer rows 183, 198) -------------------------------------
+
+
+def _ttl_task(namespace, ttl):
+    from rome.stream import OUTPUT_NS, StreamTask
+
+    config = StreamConfig(name="infer", process_func=lambda xs: xs, output_ttl=ttl)
+    group = namespace.namespace("infer")
+    return StreamTask(0, config, group, namespace), group.namespace(OUTPUT_NS)
+
+
+def test_a_task_reaps_by_key_only_what_nobody_collected(namespace):
+    """The task is `OUTPUT_NS`'s only writer, so it remembers what it wrote and pops past the
+    TTL -- no scan. A record its client already took pops as absent and is not an orphan."""
+    task, outputs = _ttl_task(namespace, 10.0)
+    task.emit("collected", 1)
+    task.emit("orphan", 2)
+    assert outputs.pop("collected", None) is not None, "its client took it"
+    now = time.monotonic()
+    assert task.reap_outputs(now=now) == 0, "nothing is past the TTL yet"
+    assert outputs.get("orphan") is not None
+    assert task.reap_outputs(now=now + 11.0) == 1
+    assert outputs.get("orphan") is None and task.reaped == 1
+    assert not task._emitted, "both forgotten: one collected, one reaped"
+
+
+def test_a_record_inside_its_ttl_is_left_alone(namespace):
+    task, outputs = _ttl_task(namespace, 10.0)
+    task.emit("live", 1)
+    assert task.reap_outputs(now=time.monotonic() + 5.0) == 0
+    assert outputs.get("live") is not None and list(task._emitted) == ["live"]
+
+
+def test_without_a_ttl_nothing_is_remembered_or_reaped(namespace):
+    """The default: a consumer that drains with `get_outputs` is swept by its own drain."""
+    task, outputs = _ttl_task(namespace, None)
+    task.emit("kept", 1)
+    assert not task._emitted
+    assert task.reap_outputs(now=time.monotonic() + 1e9) == 0
+    assert outputs.get("kept") is not None
+
+
+def test_a_nonpositive_ttl_is_refused():
+    with pytest.raises(ValueError, match="output_ttl"):
+        StreamConfig(name="infer", process_func=lambda xs: xs, output_ttl=0).validate()
+
+
+def test_a_client_pops_its_own_answer_by_key_from_a_running_stream(stream, namespace):
+    """Against a real `Stream`: two requests, each read by key, in the opposite order to their
+    submission. A pop takes only its own key and leaves the other's answer where it was."""
+    config = StreamConfig(name="infer", process_func=lambda xs: [x.upper() for x in xs],
+                          batch_size=4, poll_interval=0.01, output_ttl=60.0)
+
+    async def scenario():
+        await stream.start(config)
+        stream.submit("a", request_id="ra")
+        stream.submit("b", request_id="rb")
+        b = await stream.get_output("rb", timeout=2.0, poll_interval=0.01)
+        a = stream.pop_output("ra")
+        again = stream.pop_output("ra")
+        await stream.stop()
+        return a, b, again
+
+    a, b, again = asyncio.run(scenario())
+    assert (a["request_id"], a["result"]) == ("ra", "A")
+    assert (b["request_id"], b["result"]) == ("rb", "B")
+    assert again is None, "a pop removes the record; the second reader finds nothing"
+

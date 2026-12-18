@@ -31,6 +31,7 @@ import os
 import time
 import traceback
 import uuid
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -106,8 +107,13 @@ DIFFERENT kinds of operation:
 * a **point get** -- ``_recv_dmsg_and_val`` <- ``Namespace.get`` <-
   :meth:`StreamTask.pending_observed_at`, the depth diagnostic.
 
-So no call pattern is pathological and de-scanning fixes nothing: the dictionary
-had stopped serving. The design client sat **743 s** against its own 110 s wait,
+~~So no call pattern is pathological and de-scanning fixes nothing: the dictionary
+had stopped serving.~~ **REFUTED by job `25179321` (asteer row 198, 2026-12-11)**: Dragon's
+client logged 590 successful point gets, a flat 6 a minute straight through that job's
+22-minute dead window. Point gets kept working; the scan, which must hear from every
+manager, is what did not return. So the design client no longer scans at all: it pops its
+own answer by key (:meth:`Stream.pop_output`), and the task reaps what nobody collected
+(:attr:`StreamConfig.output_ttl`). The design client sat **743 s** against its own 110 s wait,
 because that wait is checked BETWEEN polls while the poll itself was unbounded --
 see `SurrogateStreamClient.score` in the smb example. **Why it stops serving is
 still unattributed** (item 166 closed without attributing why ``_keys`` never
@@ -210,6 +216,15 @@ class StreamConfig:
     ddict_kwargs : dict, optional
         Passed to ``DDict(...)`` when the manager allocates the group's
         dictionary. Defaults to :data:`DEFAULT_STREAM_DDICT_KWARGS`.
+    output_ttl : float, optional
+        Seconds after which this task pops, by key, an output record it wrote
+        that nobody has collected. ``None`` (the default) never reaps, which is
+        right for a consumer that drains with :meth:`Stream.get_outputs`: the
+        drain sweeps everything. A consumer that pops by key
+        (:meth:`Stream.pop_output` / :meth:`Stream.get_output`) leaves behind
+        the record of any client that gave up, so it sets this well above its
+        own wait. **No scan is involved**: the task is the namespace's only
+        writer, so it remembers what it wrote (asteer row 166's principle).
     """
 
     name: str = "default"
@@ -231,6 +246,7 @@ class StreamConfig:
     load_kwargs: Dict[str, Any] = field(default_factory=dict)
     ddict: Any = None
     ddict_kwargs: Optional[Dict[str, Any]] = None
+    output_ttl: Optional[float] = None
 
     def validate(self) -> None:
         if self.stream_func is None and self.process_func is None:
@@ -240,6 +256,8 @@ class StreamConfig:
             )
         if self.num_streams < 1:
             raise ValueError("StreamConfig.num_streams must be >= 1")
+        if self.output_ttl is not None and not self.output_ttl > 0:
+            raise ValueError("StreamConfig.output_ttl must be positive, or None to never reap")
 
     def describe_resources(self) -> Dict[str, Any]:
         if self.task_description is not None:
@@ -326,6 +344,11 @@ class StreamTask:
         self._outputs = ddict.namespace(OUTPUT_NS)
         self._status_key = f"{STATUS_NS}|{index}"
         self._pending_key = f"{PENDING_NS}|{index}"
+        #: request_id -> monotonic time this task wrote its output, oldest first. Kept
+        #: only when ``config.output_ttl`` is set; local to the task's own process.
+        self._emitted: "OrderedDict[str, float]" = OrderedDict()
+        #: Orphans this task has popped, for the record (asteer row 198, criterion 5).
+        self.reaped = 0
         self.status = StreamStatus.NOT_STARTED
 
     # -- crossing a process boundary ----------------------------------------
@@ -450,12 +473,43 @@ class StreamTask:
             "completed_at": time.time(),
         }
         self._outputs[request_id] = record
+        if self.config.output_ttl is not None:
+            self._emitted[request_id] = time.monotonic()
+            self.reap_outputs()
         if self.config.on_output is not None:
             try:
                 self.config.on_output(record)
             except Exception:  # noqa: BLE001 - a bad hook must not kill the stream
                 traceback.print_exc()
         return record
+
+    def reap_outputs(self, now: Optional[float] = None) -> int:
+        """Pop, by key, every output this task wrote more than ``output_ttl`` ago.
+
+        Returns how many were still there -- orphans, whose client gave up. A
+        record its client already collected pops as absent and counts nothing.
+        Called on each emit and while idle, so no thread or timer is added.
+        """
+        ttl = self.config.output_ttl
+        if ttl is None or not self._emitted:
+            return 0
+        cutoff = (time.monotonic() if now is None else now) - ttl
+        found = 0
+        while self._emitted:
+            rid, at = next(iter(self._emitted.items()))
+            if at > cutoff:
+                break
+            del self._emitted[rid]
+            # `None`, not `_MISSING`: `Namespace.pop` reads `_MISSING` as "no default" and
+            # raises on an absent key. Output records are always dicts.
+            if self._outputs.pop(rid, None) is not None:
+                found += 1
+        if found:
+            self.reaped += found
+            log.info("%s[%d] reaped %d orphaned output%s older than %.0fs (%d in all)",
+                     self.config.name, self.index, found, "" if found == 1 else "s", ttl,
+                     self.reaped)
+        return found
 
     # -- weights ------------------------------------------------------------
 
@@ -645,6 +699,19 @@ class Stream:
         records.sort(key=lambda r: r.get("completed_at", 0.0))
         return records
 
+    def pop_output(self, request_id: str,
+                   stream: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """One request's result if it has arrived, else ``None``. Never waits.
+
+        **A single point pop: no** ``keys()`` **scan, no fan-out to every manager,
+        and no race with another client** -- each caller removes only its own
+        key. The synchronous half of :meth:`get_output`, for a caller that
+        polls on a thread of its own.
+        """
+        ns = self._namespace(self._resolve_name(stream)).namespace(OUTPUT_NS)
+        record = ns.pop(request_id, None)
+        return record if isinstance(record, dict) else None
+
     async def get_output(self, request_id: str, stream: Optional[str] = None,
                          timeout: Optional[float] = None,
                          poll_interval: float = 0.05) -> Optional[Dict[str, Any]]:
@@ -653,10 +720,9 @@ class Stream:
         Returns ``None`` on timeout rather than raising, so a caller polling
         several requests can keep going.
         """
-        ns = self._namespace(self._resolve_name(stream)).namespace(OUTPUT_NS)
         deadline = None if timeout is None else time.time() + timeout
         while True:
-            record = ns.pop(request_id, None)
+            record = self.pop_output(request_id, stream)
             if record is not None:
                 return record
             if deadline is not None and time.time() >= deadline:
@@ -868,6 +934,7 @@ async def _managed_loop(task: "StreamTask", ctx: StreamContext) -> None:
         task.maybe_reload(ctx)
         batch = task.claim(config.batch_size)
         if not batch:
+            task.reap_outputs()
             await asyncio.sleep(config.poll_interval)
             continue
         await _process_batch(task, ctx, batch)
