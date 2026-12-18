@@ -40,7 +40,7 @@ TRAIN_COMPLETE_MARKER = "train_complete"
 
 __all__ = ["run_round", "main", "scaffold_split", "evaluate", "Ensemble", "Bundle",
            "load_state", "preorg_predictor", "STATE_NAME", "TRAIN_COMPLETE_MARKER",
-           "DERIVED_PROPERTY", "SCALE_FLOOR", "SERVED_PROPERTIES",
+           "DERIVED_PROPERTY", "SCALE_FLOOR", "SERVED_PROPERTIES", "RISK_BASIS_METRIC",
            "PRIOR_NAME", "PRIOR_VALUES", "write_prior"]
 
 
@@ -54,18 +54,42 @@ __all__ = ["run_round", "main", "scaffold_split", "evaluate", "Ensemble", "Bundl
 #: item 66 settled for `PROPERTY_FOR_METRIC`. The driver must import nothing heavy (CON-4) and
 #: this module owns torch, so the wrapper cannot import the driver and the driver cannot import
 #: the wrapper. A test is what keeps one string one string.
-DERIVED_PROPERTY = "induced_fit_risk"
+# **Imported, not retyped** (R2b commit 2). IMPRESS's client now merges this metric across two
+# versions and cannot import this module, so the name lives in `asteer.risk` where all three
+# repos can read it. Re-exported here because `preorg.py` and the tests import it from here.
+from asteer.risk import DERIVED_PROPERTY  # noqa: E402, PLC0415
 
-#: The three quantities a served version must hold, because `preorg_score/spec.yaml` puts all
-#: four of its metrics in `metrics_reported` and a missing one is an integrity failure by the
-#: toolkit's own rule.
+#: The quantities a served version must hold, because `preorg_score/spec.yaml` puts each of
+#: them in `metrics_reported` and a missing one is an integrity failure by the toolkit's own
+#: rule.
 #:
 #: A round may name fewer -- a corpus with only one label type is a real situation and fitting
 #: it is honest -- but the result is **not servable**, and `preorg_predictor` says so by name
-#: rather than serving three keys and omitting the fourth. `sigmoid(z)` over one quantity is a
-#: perfectly good number and a different one from the judgement over three, and giving it the
+#: rather than serving some keys and omitting others. `sigmoid(z)` over one quantity is a
+#: perfectly good number and a different one from the judgement over two, and giving it the
 #: same name is how a metric quietly changes meaning between versions.
-SERVED_PROPERTIES: tuple = ("preorg_rmsd", "rotamer_entropy", "ligand_rmsf")
+#:
+#: **THIS TUPLE SHRANK FROM THREE TO TWO ON 2026-12-15** (R2), so `induced_fit_risk` IS a
+#: different number from this version on, and that is the thing the paragraph above warns
+#: about happening silently. It does not happen silently here:
+#:
+#: - `RISK_BASIS_METRIC` is served beside the risk, so a consumer can tell the two apart;
+#: - `run_round` writes the property names into the manifest's notes;
+#: - **`Bundle.RISK_WEIGHTS` is `{}`**, so the weights fall back to `1/len(ensembles)` and
+#:   rebalanced from 1/3 to 1/2 **with no diff at all** -- which is the second reason this
+#:   needed recording rather than a comment.
+#:
+#: **Risk values from before and after this version are not comparable.**
+SERVED_PROPERTIES: tuple = ("preorg_rmsd", "ligand_rmsf")
+
+#: How many properties `induced_fit_risk` was computed over, served beside it.
+#:
+#: **A count and not a name list, because the channel carries floats.** A tool's metrics are
+#: `dict[str, float]` (`PreorgScoreAgent._metrics`), so a string cannot be served at all --
+#: and a count is enough for the failure the guard in `Bundle.risk` names, which is a
+#: consumer unable to tell a 2-property risk from a 3-property one. The names go in the
+#: manifest, where a string is allowed and where a response's version can be looked up.
+from asteer.risk import RISK_BASIS_METRIC  # noqa: E402, PLC0415
 
 #: Where a prior keeps its constants, beside the weights a fitted version would write. A file
 #: rather than a constant in this module, so the registry records what was actually served: a
@@ -97,9 +121,12 @@ PRIOR_NAME = "prior.json"
 #: corpus scale (decision L2), and the corpus mean's z-score is zero.
 PRIOR_VALUES: Dict[str, float] = {
     "preorg_rmsd": 1.401,
-    "rotamer_entropy": 0.187,
     "ligand_rmsf": 0.908,
     DERIVED_PROPERTY: 0.0,
+    # **The basis the risk above was computed over** (R2, decision D). It lives HERE rather
+    # than being added by the prior's predictor, so a prior and a fitted version serve
+    # byte-identical key sets and no client's metrics depend on which one answered.
+    RISK_BASIS_METRIC: float(len(SERVED_PROPERTIES)),
 }
 
 #: The smallest standard deviation a property's corpus may have before the z-score stops
@@ -505,6 +532,16 @@ def load_state(version_dir: str, manifest: Any = None) -> Bundle:
     return Bundle(ensembles, state.get("scale") or {}, state.get("featuriser", ""))
 
 
+def _properties_of(model_id: str) -> tuple:
+    """Which of Model B's properties this id serves.
+
+    A per-property id is `<base>.<property>` (R2b, decision E); anything else serves the whole
+    set, which is what keeps the legacy `pocket_preorg` id and the v1-v5 versions readable.
+    """
+    suffix = str(model_id).rsplit(".", 1)[-1]
+    return (suffix,) if suffix in SERVED_PROPERTIES else tuple(SERVED_PROPERTIES)
+
+
 def write_prior(registry_root: str, model_id: str,
                 values: Optional[Dict[str, float]] = None) -> int:
     """Publish a version with **no corpus**: the flat prior, unpromoted, as `v0`.
@@ -529,15 +566,30 @@ def write_prior(registry_root: str, model_id: str,
 
     from asteer.contracts import ModelManifest  # noqa: PLC0415
     from asteer.registry import ModelRegistry  # noqa: PLC0415
+    from asteer.risk import z_key  # noqa: PLC0415
 
     payload = dict(PRIOR_VALUES if values is None else values)
-    missing = [p for p in (*SERVED_PROPERTIES, DERIVED_PROPERTY) if p not in payload]
-    if missing:
-        raise ValueError(
-            f"a prior must carry every key `preorg_score` puts in `metrics_reported`; "
-            f"missing {missing}. Serving three and omitting the fourth is an integrity "
-            "failure by the toolkit's own rule, and a prior is not exempt from it"
-        )
+    # **R2b commit 2: a per-property id gets a per-property prior.** Each promoted pointer is
+    # independent, so each id needs something to serve when nothing is promoted for it; a
+    # prior carrying both properties under one id would put a number for `ligand_rmsf` behind
+    # `preorg_rmsd`'s pointer.
+    own = _properties_of(model_id)
+    if set(own) != set(SERVED_PROPERTIES):
+        payload = {p: payload[p] for p in own if p in payload}
+    # **z = 0 BY CONSTRUCTION, and this is the prior's whole claim.** The prior is the corpus
+    # mean, so its standardised prediction is exactly zero -- and that is what lets a prior
+    # take part in the merge beside a promoted version (decision i) without the client
+    # knowing which kind answered. It carries NO sigma, as it never has.
+    for prop in own:
+        payload.setdefault(z_key(prop), 0.0)
+    if set(own) == set(SERVED_PROPERTIES):
+        missing = [p for p in (*SERVED_PROPERTIES, DERIVED_PROPERTY) if p not in payload]
+        if missing:
+            raise ValueError(
+                f"a prior must carry every key `preorg_score` puts in `metrics_reported`; "
+                f"missing {missing}. Serving three and omitting the fourth is an integrity "
+                "failure by the toolkit's own rule, and a prior is not exempt from it"
+            )
     registry = ModelRegistry(registry_root)
     version = (max(existing) + 1) if (existing := registry.versions(model_id)) else 0
     manifest = ModelManifest(
@@ -581,15 +633,25 @@ def _prior_predictor(version_dir: str):
         )
     with open(path, encoding="utf-8") as fh:
         values = {str(k): float(v) for k, v in json.load(fh).items()}
-    missing = [p for p in (*SERVED_PROPERTIES, DERIVED_PROPERTY) if p not in values]
+    # **Per-property since R2b commit 2**: this id's own properties, plus the derived metric
+    # only when the id serves every one of them. A per-property prior carries one property and
+    # no risk, exactly as the fitted version for that id does -- the four-metric contract is a
+    # statement about the MERGE now, and the merge is where it is checked.
+    # The id is the version directory's parent: `<registry>/<model_id>/v<N>`, which is the
+    # layout `asteer.registry` documents and owns.
+    own = _properties_of(os.path.basename(os.path.dirname(os.path.normpath(version_dir))))
+    wanted = (*own, DERIVED_PROPERTY) if set(own) == set(SERVED_PROPERTIES) else own
+    missing = [p for p in wanted if p not in values]
     if missing:
         raise ValueError(
-            f"{path} is missing {missing}, and `preorg_score` requires all four in "
-            "`metrics_reported`. Serving three keys and omitting the fourth is an integrity "
-            "failure by the toolkit's own rule"
+            f"{path} is missing {missing}, which {list(wanted)} requires. Serving some keys "
+            "and omitting another is an integrity failure by the toolkit's own rule"
         )
 
     def predict(features):  # noqa: ARG001 -- a flat prior reads no features, by decision
+        # The prior serves the same keys a fitted version does, this one included: a client
+        # that branched on whether the basis was present would be branching on which kind of
+        # version answered, which is what the version in the response already says.
         return dict(values), {}
 
     return predict
@@ -661,14 +723,19 @@ def preorg_predictor(version_dir: str, manifest: Any = None):
             f"{version_dir} holds a bundle that names no property. Serving it would mean "
             "choosing a key for it here, which is the defect J8 removed. Refit the round."
         )
-    unservable = [p for p in SERVED_PROPERTIES if p not in props]
-    if unservable:
+    # **R2b commit 2 moved this check, and the move is the episode.** A version used to have
+    # to hold EVERY served property, because it was the thing that answered a score request
+    # and a payload missing a metric fails `metrics_reported`. Since the split a version holds
+    # exactly one property on purpose, and the four-metric contract is a statement about the
+    # MERGE that `PreorgScoreAgent` performs across the promoted versions -- which is where it
+    # is now checked. What is still refused here is a version serving a property that is not
+    # Model B's at all, because that is the one error no merge can detect.
+    foreign = [p for p in props if p not in SERVED_PROPERTIES]
+    if foreign:
         raise ValueError(
-            f"{version_dir} holds {props} and `preorg_score` requires "
-            f"{list(SERVED_PROPERTIES)} plus the derived {DERIVED_PROPERTY!r} in "
-            f"`metrics_reported`, so it is missing {unservable}. Serving three keys and "
-            "omitting the fourth is an integrity failure by the toolkit's own rule. The round "
-            "that produced this fitted what it named; name all three and refit."
+            f"{version_dir} holds {foreign}, which {model_id} does not serve. Serving it "
+            f"would report that number under one of {list(SERVED_PROPERTIES)}'s names, and "
+            "the arithmetic would not complain (J8)."
         )
     missing_scale = [p for p in props if p not in ensemble.scale]
     if missing_scale:
@@ -698,10 +765,34 @@ def preorg_predictor(version_dir: str, manifest: Any = None):
         means, sigmas = ensemble([row])
         value = {prop: means[prop][0] for prop in props}
         sigma = {prop: sigmas[prop][0] for prop in props}
-        # **The risk is derived here and never measured** (decision L2), and here is the
-        # stream rather than the agent because the scale it z-scores against is a fact about
-        # the fit. `PreorgScoreAgent` only passes values through; it has no corpus.
-        value[DERIVED_PROPERTY], sigma[DERIVED_PROPERTY] = ensemble.risk(value, sigma)
+        # **The z-scores, which are what a merge point combines** (R2b commit 2). A client
+        # cannot standardise a prediction it did not fit -- the centre and spread are facts
+        # about this fit -- so the version serves `z:<property>` and
+        # `asteer.risk.combine_risk` only combines. This is also what lets the risk be
+        # computed when one property comes from a promoted version and the other from the
+        # prior, which is the user's decision (i) of 2026-12-15.
+        from asteer.risk import z_key  # noqa: PLC0415
+
+        for prop in props:
+            zk = z_key(prop)
+            value[zk], sigma[zk] = ensemble.z_of(prop, value[prop], sigma[prop])
+        # **The risk is derived at the MERGE now, not here**, because no per-property version
+        # holds both quantities. A version that happens to hold every served property still
+        # derives it, so a single-version deployment keeps working and the legacy v1-v5
+        # bundles stay readable.
+        if all(p in props for p in SERVED_PROPERTIES):
+            value[DERIVED_PROPERTY], sigma[DERIVED_PROPERTY] = ensemble.risk(value, sigma)
+        # **And what it was computed OVER, beside it** (R2, decision D). The risk changed
+        # meaning on 2026-12-15 when `SERVED_PROPERTIES` went from three to two, and the
+        # weights rebalanced from 1/3 to 1/2 with no diff because `RISK_WEIGHTS` is empty.
+        # Without this a consumer comparing a value from v5 with one from v6 has no way to
+        # know they are different quantities -- which is the exact failure `Bundle.risk`'s
+        # refusal message names.
+        # Decision D: say what the risk was a judgement OVER, because the set shrank from
+        # three to two on 2026-12-15 and `RISK_WEIGHTS` being empty rebalanced the weights
+        # from 1/3 to 1/2 with no diff -- two different quantities under one name otherwise.
+        if DERIVED_PROPERTY in value:
+            value[RISK_BASIS_METRIC] = PRIOR_VALUES[RISK_BASIS_METRIC]
         return value, sigma
 
     return predict
@@ -882,17 +973,24 @@ class Bundle:
                 "quantities is a perfectly good number and a different one; giving it this "
                 "name is how a metric changes meaning between versions"
             )
-        weights = self.RISK_WEIGHTS or {p: 1.0 / len(self.ensembles) for p in self.ensembles}
-        total = sum(weights.get(p, 0.0) for p in self.ensembles) or 1.0
-        z_mean = 0.0
-        z_var = 0.0
+        from asteer.risk import combine_risk  # noqa: PLC0415
+
+        z, z_sigma = {}, {}
         for prop in self.ensembles:
-            centre, spread = self.scale[prop]
-            w = weights.get(prop, 0.0) / total
-            z_mean += w * (float(means[prop]) - centre) / spread
-            z_var += (w * float(sigmas[prop]) / spread) ** 2
-        value = 1.0 / (1.0 + math.exp(-z_mean))
-        return value, value * (1.0 - value) * math.sqrt(z_var)
+            z[prop], z_sigma[prop] = self.z_of(prop, means[prop], sigmas[prop])
+        return combine_risk(z, z_sigma, self.RISK_WEIGHTS or None)
+
+    def z_of(self, prop: str, mean: float, sigma: float) -> Tuple[float, float]:
+        """This property's standardised prediction, and the sigma of it.
+
+        **This is what a per-property version serves to the merge point** (R2b commit 2). A
+        client cannot standardise a prediction it did not fit -- the centre and spread belong
+        to the version -- so the version does it and `asteer.risk.combine_risk` only combines.
+        """
+        from asteer.risk import z_score  # noqa: PLC0415
+
+        centre, spread = self.scale[prop]
+        return z_score(mean, sigma, centre, spread)
 
     def save(self, version_dir: str) -> str:
         import torch  # noqa: PLC0415
@@ -955,13 +1053,17 @@ def run_round(job: Dict[str, Any], *, fit: Optional[Fitter] = None) -> str:
             "reaches here without them was built by something else"
         )
 
-    # **One report per property, and the manifest carries the worst of each.** A version is one
-    # promotion decision over three regressions, so promoting on the best of them would serve
-    # two keys on a third's strength -- and `preorg_score`'s clients read each key as its own
-    # quantity. The per-property numbers are in `metrics.json` and in the notes; the gate reads
-    # the conservative ones.
+    # **One report per property, and since R2b each gets its OWN VERSION.** `_worst_of` used to
+    # fold these into one manifest taking the most conservative value of every field, because a
+    # version was one promotion decision over several regressions and promoting on the best of
+    # them would have served two keys on a third's strength. That was sound while the three were
+    # served as one bundle -- and it also made a working model invisible: `ligand_rmsf` reached
+    # `logo_r2` 0.686 and was refused on `preorg_rmsd`'s -0.434 (backlog 209). Per-property
+    # versions remove the ambiguity at its source instead of guarding it, so `_worst_of` is
+    # DELETED rather than taught a mode.
     reports = {prop: evaluate(rows, job, fitter) for prop, rows in by_property.items()}
-    report = _worst_of(reports, properties)
+    report = dict(reports[properties[0]]) if len(properties) == 1 else _merged_shape(reports,
+                                                                                    properties)
 
     weights = "none"
     fitted: Dict[str, Any] = {}
@@ -994,6 +1096,41 @@ def run_round(job: Dict[str, Any], *, fit: Optional[Fitter] = None) -> str:
     elapsed = time.process_time() - started
 
     version = _publish(job, report, elapsed)
+
+    # **R2b commit 1: one version per property, under its own id.** The merged version above is
+    # still published and is still what `preorg_score` reads -- serving moves in commit 2 -- so
+    # the loop is unchanged while the gate starts judging each property on its own evidence.
+    # **The transitional duplication is deliberate**: for one commit the same fit is published
+    # under three ids, which is the price of changing the gate without stopping serving.
+    per_property: Dict[str, int] = {}
+    for prop in properties:
+        if prop not in fitted or not hasattr(fitted[prop], "save"):
+            # **No weights, so no version.** A property that did not fit simply has none,
+            # which is how per-property versions answer `Bundle`'s partial-artifact
+            # objection -- there is no partially-complete artifact to misread.
+            #
+            # The `save` guard mirrors the merged path's: a fitter may return something that
+            # cannot be written (the tests use one), and publishing a manifest that claims
+            # `weights=ensemble.pt` over a directory without one is precisely the integrity
+            # failure this commit exists to fix.
+            continue
+        prop_id = f"{job['model_id']}.{prop}"
+        prop_job = {**job, "properties": [prop], "model_id": prop_id}
+        # **Its OWN weights, in its own directory.** Commit 1 published a manifest saying
+        # `weights=ensemble.pt` over a directory that had none -- exactly the integrity
+        # failure `Bundle`'s docstring warns about, a version looking complete and serving
+        # nothing. A per-property version now carries a one-property bundle: that ensemble
+        # and that property's scale, which is what lets it serve its own z-score.
+        prop_dir = _version_dir(prop_job)
+        os.makedirs(prop_dir, exist_ok=True)
+        prop_weights = Bundle({prop: fitted[prop]}, {prop: scale[prop]},
+                              featuriser=_featuriser_name(job)).save(prop_dir)
+        prop_report = {**reports[prop], "weights": prop_weights,
+                       "per_property": {prop: reports[prop]}}
+        per_property[prop_id] = _publish(
+            prop_job, prop_report, elapsed, model_id=prop_id, trained_on=prop)
+    report["per_property_versions"] = per_property
+
     with open(os.path.join(output_dir, "metrics.json"), "w") as fh:
         json.dump({**report, "version": version,
                    "train_seconds_cpu": elapsed}, fh, indent=2)
@@ -1003,8 +1140,13 @@ def run_round(job: Dict[str, Any], *, fit: Optional[Fitter] = None) -> str:
     return output_dir
 
 
-def _worst_of(reports: Dict[str, Dict[str, Any]], order: Sequence[str]) -> Dict[str, Any]:
+def _merged_shape(reports: Dict[str, Dict[str, Any]], order: Sequence[str]) -> Dict[str, Any]:
     """One report from several: the **most conservative** value of each field.
+
+    **This was `_worst_of`, and R2b retired what it was FOR.** Nothing is gated on its output
+    any more -- the gate reads the per-property versions. It survives only to keep the legacy
+    merged version's manifest the shape it has always been, for the one commit before serving
+    moves, and goes with it. **Do not gate anything on this.**
 
     Worst and not mean, for the reason the loop above gives: a mean would let a strong
     regression carry a weak one past the gate, and the three keys are read separately by
@@ -1051,7 +1193,8 @@ def _version_dir(job: Dict[str, Any]) -> str:
     return str(_registry(job).version_dir(job["model_id"], _next_version(job)))
 
 
-def _publish(job: Dict[str, Any], report: Dict[str, Any], elapsed: float) -> int:
+def _publish(job: Dict[str, Any], report: Dict[str, Any], elapsed: float,
+             *, model_id: str = "", trained_on: str = "") -> int:
     """Write `v{N}` through `asteer.registry`, **unpromoted**.
 
     Only the controller flips the promoted pointer (CON-6). A trainer that promoted its own
@@ -1063,9 +1206,14 @@ def _publish(job: Dict[str, Any], report: Dict[str, Any], elapsed: float) -> int
     from asteer.registry import ModelRegistry  # noqa: PLC0415
 
     registry = ModelRegistry(job["registry_root"])
-    version = _next_version(job)
+    # **R2b: a per-property version is published under its OWN id**, so it gets its own version
+    # sequence and its own promoted pointer. `_next_version` reads the registry, so passing the
+    # id through is the whole of it -- `asteer.registry` is keyed on `model_id` end to end and
+    # needed no change at all.
+    model_id = model_id or job["model_id"]
+    version = _next_version({**job, "model_id": model_id})
     manifest = ModelManifest(
-        model_id=job["model_id"],
+        model_id=model_id,
         version=version,
         trained_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),
         corpus_size=int(job["corpus_size"]),
@@ -1084,7 +1232,9 @@ def _publish(job: Dict[str, Any], report: Dict[str, Any], elapsed: float) -> int
         # each one to be a property this model may serve (asteer J12): a version that fitted
         # two of its own and one of somebody else's is not promotable on the strength of the
         # two, because `preorg_score`'s clients read each key as its own quantity.
-        trained_on=",".join(str(p) for p in job["properties"]),
+        # One property for a per-property version, which is what lets the gate judge it on its
+        # own evidence instead of on its weakest sibling's.
+        trained_on=trained_on or ",".join(str(p) for p in job["properties"]),
         min_holdout_n=int(job["min_holdout_n"]),
         min_effect_size=float(job["min_effect_size"]),
         # CPU wall clock, as what it is. Never converted into a GPU-hour (backlog item 48).
@@ -1093,6 +1243,13 @@ def _publish(job: Dict[str, Any], report: Dict[str, Any], elapsed: float) -> int
         notes=" ".join(filter(None, [
             str(job.get("notes") or ""),
             f"properties={'+'.join(str(p) for p in job['properties'])}",
+            # **What `induced_fit_risk` was computed OVER, by name** (R2, decision D). Not
+            # the same question as `properties=` above: that is what the round FITTED, this
+            # is what the derived metric is a judgement over, and a round may fit more than
+            # it serves. Recorded because the set shrank from three to two on 2026-12-15 and
+            # the weights rebalanced from 1/3 to 1/2 with no diff -- so a reader comparing a
+            # risk across versions needs the version to say which quantity it is.
+            f"risk_basis={'+'.join(str(p) for p in SERVED_PROPERTIES)}",
             # Both counts, because they answer different questions and J2 showed how far
             # apart they can be: how many clusters the corpus has, and how many the grouped
             # fold actually held out.

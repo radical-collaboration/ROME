@@ -516,3 +516,58 @@ def test_a_crash_between_take_and_commit_leaves_every_record_owed(tmp_path):
     assert len(b.corpus.take()) == 3, "a record was retired by a take that never committed"
     b.corpus.commit(taken)
     assert len(b.corpus.take()) == 0
+
+
+# ---------------------------------------------------------------------------
+# S1a: a per-property id can be served at all
+# ---------------------------------------------------------------------------
+
+
+def test_a_per_property_id_resolves_to_its_models_stream_builder():
+    """**The `KeyError` that made R2b invisible to the campaign.**
+
+    `_stream_build` was a dict keyed on the three TRAINED ids, so every id R2b publishes under
+    raised -- and a campaign asking for one met the cold-start deadlock rather than a stream.
+    """
+    from examples.impress.small_molecule_binding import run_asd_surrogates_rome as asd  # noqa: PLC0415, E501
+
+    preorg = asd._stream_build("pocket_preorg")
+    assert asd._stream_build("pocket_preorg.ligand_rmsf") is preorg
+    assert asd._stream_build("pocket_preorg.preorg_rmsd") is preorg
+
+
+def test_an_unsplit_model_still_resolves_directly():
+    from examples.impress.small_molecule_binding import run_asd_surrogates_rome as asd  # noqa: PLC0415, E501
+
+    assert asd._stream_build("aff_delta") is not asd._stream_build("lig_anchor")
+
+
+def test_an_id_no_model_expands_to_is_refused_by_name_not_by_keyerror_alone():
+    """A bare `KeyError: 'x'` names the fault and not the fix; this names both."""
+    import pytest  # noqa: PLC0415
+
+    from examples.impress.small_molecule_binding import run_asd_surrogates_rome as asd  # noqa: PLC0415, E501
+
+    with pytest.raises(KeyError) as caught:
+        asd._stream_build("pocket_preorg.bogus")
+    message = str(caught.value)
+    assert "pocket_preorg.ligand_rmsf" in message, "the refusal must list what IS servable"
+    assert "aff_delta" in message
+
+
+def test_the_expansion_comes_from_asteer_and_is_not_a_prefix_split_done_here():
+    """**A second place that knows how an id decomposes can disagree with the gate.**
+
+    Pinned by mutation: if `_stream_build` ever splits on `.` itself, an id whose prefix is a
+    real model but which `asteer.promotion` does not declare would start being servable, and
+    the gate would then refuse it as `model_unknown` -- a cold start failing one layer later.
+    """
+    from examples.impress.small_molecule_binding import run_asd_surrogates_rome as asd  # noqa: PLC0415, E501
+    from asteer.promotion import promotable_ids  # noqa: PLC0415
+
+    for served in promotable_ids("pocket_preorg"):
+        assert asd._stream_build(served) is asd._stream_build("pocket_preorg")
+    import pytest  # noqa: PLC0415
+
+    with pytest.raises(KeyError):
+        asd._stream_build("pocket_preorg.rotamer_entropy")

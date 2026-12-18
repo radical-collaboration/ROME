@@ -713,18 +713,32 @@ def test_the_real_ensemble_is_written_and_loads_back(tmp_path):
 # -- J8: a predictor reads its provenance instead of assuming it -----------------------
 
 
+#: What `_corpus_all()` carries, which is NOT what a round fits any more. `rotamer_entropy`
+#: is still measured and still in every corpus; since R2 no version is fitted to it.
+_ALL_PROPERTIES = ("preorg_rmsd", "rotamer_entropy", "ligand_rmsf")
+
+
 def _fitted_version(tmp_path, *, properties=None, **over):
     """One real round, written to v0, with the bundle on disk.
 
-    **All three properties by default, because that is what a servable version is** (J12):
-    `preorg_score` requires all four of its metrics, so a bundle holding fewer is fittable and
-    not servable. The corpus carries every property the round names, because a round filters
-    on them -- which is the whole of item 66 and the reason a mismatched fixture produces a
+    **Every property Model B serves, because that is what a servable version is** (J12):
+    `preorg_score` requires all of its metrics, so a bundle holding fewer is fittable and not
+    servable. The corpus carries every property the round names, because a round filters on
+    them -- which is the whole of item 66 and the reason a mismatched fixture produces a
     version with a manifest and no weights rather than a visible failure.
+
+    **The default is read from `DEFAULT_PROPERTIES`, not retyped** (R2, 2026-12-15). It was a
+    literal three-tuple, so dropping `rotamer_entropy` left the fixture fitting a property no
+    version serves and the mismatch surfaced as two failing key-set assertions rather than as
+    this line. The corpus still carries all three whatever the round names -- which is
+    exactly production's shape since R2, and what makes a label survive its model.
     """
     pytest.importorskip("torch.nn", reason="the wrapper's own dependency")
-    properties = tuple(properties or ("preorg_rmsd", "rotamer_entropy", "ligand_rmsf"))
-    corpus = (_corpus_all() if len(properties) == 3
+    from examples.impress.small_molecule_binding.preorg import (  # noqa: PLC0415
+        DEFAULT_PROPERTIES)
+
+    properties = tuple(properties or DEFAULT_PROPERTIES)
+    corpus = (_corpus_all() if set(properties) <= set(_ALL_PROPERTIES)
               else [r for p in properties for r in _corpus(prop=p)])
     job = _job(tmp_path, corpus, epochs=40, properties=properties, **over)
     run_round(job)
@@ -759,19 +773,39 @@ def test_the_served_keys_come_from_the_weights_and_not_from_a_module_constant(tm
     # under, and since asteer's J9 Model B's featuriser reads the file a payload names.
     values, sigmas = predict({"embedding": _seeded()})
 
-    assert sorted(values) == sorted(preorg.DEFAULT_PROPERTIES + (preorg.DERIVED_PROPERTY,))
-    assert sorted(sigmas) == sorted(values)
+    from examples.impress.small_molecule_binding.preorg_train_wrapper import (
+        RISK_BASIS_METRIC)
+
+    from asteer.risk import RISK_KEY_PREFIX  # noqa: PLC0415
+
+    scored = {k: v for k, v in values.items() if not k.startswith(RISK_KEY_PREFIX)}
+    assert sorted(scored) == sorted(
+        preorg.DEFAULT_PROPERTIES + (preorg.DERIVED_PROPERTY, RISK_BASIS_METRIC))
+    # **And the z-scores beside them** (R2b commit 2): a version serves the standardised form
+    # of each property it holds, because a merge point cannot standardise what it did not fit.
+    assert sorted(k for k in values if k.startswith(RISK_KEY_PREFIX)) == sorted(
+        f"{RISK_KEY_PREFIX}{p}" for p in preorg.DEFAULT_PROPERTIES)
+    # **The count is the one served value with no sigma, and that is deliberate.** It is an
+    # exact property of the version, not an estimate, and `PreorgScoreAgent._metrics` reads
+    # the sigma map only for `preorg_rmsd`, so a fabricated 0.0 would buy nothing and claim
+    # the count had been estimated.
+    assert sorted(sigmas) == sorted(set(values) - {RISK_BASIS_METRIC})
     assert preorg.DEFAULT_PROPERTY == "preorg_rmsd", (
         "the module constant is unchanged; nothing reads it to choose a key any more"
     )
 
 
-def test_a_version_holding_fewer_than_three_properties_is_refused_by_name(tmp_path):
+def test_a_version_missing_a_served_property_is_refused_by_name(tmp_path):
     """Fittable and **not servable**, and the refusal names both halves of why.
 
-    Serving three keys and omitting the fourth is an integrity failure by the toolkit's own
-    rule, and `sigmoid(z)` over one quantity is a different number wearing the name of the
-    judgement over three.
+    Omitting a declared metric is an integrity failure by the toolkit's own rule, and
+    `sigmoid(z)` over one quantity is a different number wearing the name of the judgement
+    over the served set.
+
+    **This was `..._fewer_than_three_properties_...` until 2026-12-15** (R2), when the served
+    set became two. The fixture still fits `rotamer_entropy` alone -- a property no version
+    serves any more, which makes it the sharpest case this test has: the round publishes
+    weights and the serving still refuses.
     """
     from examples.impress.small_molecule_binding.preorg_train_wrapper import preorg_predictor
 
@@ -784,7 +818,12 @@ def test_a_version_holding_fewer_than_three_properties_is_refused_by_name(tmp_pa
         preorg_predictor(version_dir)
     message = str(caught.value)
     assert "preorg_rmsd" in message and "ligand_rmsf" in message
-    assert "metrics_reported" in message
+    # **The refusal MOVED in R2b commit 2 and this is the new one.** A version holding fewer
+    # than every served property is now legitimate -- that is the whole point of the split --
+    # so what is refused here is a version holding a property Model B does not serve at all,
+    # which is the one error no merge can detect. `rotamer_entropy` is exactly that case since
+    # R2: still measured, never served.
+    assert "rotamer_entropy" in message
 
 
 def test_a_version_fitted_with_another_featuriser_is_refused_by_name(tmp_path):
@@ -922,8 +961,10 @@ def test_a_round_naming_a_property_the_corpus_lacks_is_refused_by_that_name():
     trainer = PocketPreorgTrainer(PocketPreorgConfig())
     with pytest.raises(ValueError) as caught:
         trainer.validate(_corpus(prop="preorg_rmsd"))
-    assert "rotamer_entropy" in str(caught.value)
     assert "ligand_rmsf" in str(caught.value)
+    assert "rotamer_entropy" not in str(caught.value), (
+        "a round must not demand a property Model B no longer fits (R2, 2026-12-15)"
+    )
 
 
 def test_one_round_fits_every_property_and_writes_one_artifact(tmp_path):
@@ -1045,9 +1086,14 @@ def test_the_manifest_names_every_property_the_round_fitted(tmp_path):
     """And the gate requires every one of them to be a property this model may serve."""
     from asteer.promotion import decide
 
+    from examples.impress.small_molecule_binding.preorg import DEFAULT_PROPERTIES
+
     job, _ = _fitted_version(tmp_path)
     manifest = ModelRegistry(job["registry_root"]).read_manifest("pocket_preorg", 0)
-    assert manifest.trained_on == "preorg_rmsd,rotamer_entropy,ligand_rmsf"
+    # Two since R2 (2026-12-15), and read from the live tuple rather than retyped -- the
+    # literal that used to sit here is what made a dropped property surface three tests away
+    # from the line that dropped it.
+    assert manifest.trained_on == ",".join(DEFAULT_PROPERTIES)
     assert decide(manifest).rule != "substitute_target"
 
     import dataclasses
@@ -1075,7 +1121,7 @@ def test_a_prior_is_published_unpromoted_and_names_neither_featuriser_nor_target
     `pocket-geom-1` over nine columns it ignores.
     """
     from examples.impress.small_molecule_binding.preorg_train_wrapper import (
-        PRIOR_NAME, PRIOR_VALUES, write_prior)
+        PRIOR_NAME, PRIOR_VALUES, SERVED_PROPERTIES, write_prior)
 
     root = str(tmp_path / "registry")
     assert write_prior(root, "pocket_preorg") == 0, "an empty registry puts the prior at v0"
@@ -1088,9 +1134,16 @@ def test_a_prior_is_published_unpromoted_and_names_neither_featuriser_nor_target
     assert registry.promoted("pocket_preorg") is None
     assert "Retired by" in manifest.notes, "the exit condition rides on the version itself"
 
+    from asteer.risk import RISK_KEY_PREFIX, z_key  # noqa: PLC0415
+
     written = json.loads(
         (Path(registry.version_dir("pocket_preorg", 0)) / PRIOR_NAME).read_text())
-    assert written == PRIOR_VALUES, "the constants live in the registry, not only in the code"
+    constants = {k: v for k, v in written.items() if not k.startswith(RISK_KEY_PREFIX)}
+    assert constants == PRIOR_VALUES, "the constants live in the registry, not only in the code"
+    # **The z-scores are written too** (R2b commit 2), and they are zero by construction: a
+    # prior IS the corpus mean. They are on disk rather than derived at serve time for the
+    # same reason the constants are -- the registry records what was served.
+    assert all(written[z_key(p)] == 0.0 for p in SERVED_PROPERTIES)
 
 
 def test_a_prior_leaves_the_first_fitted_version_at_v1(tmp_path):
@@ -1117,7 +1170,8 @@ def test_the_prior_serves_four_values_and_no_sigma_without_importing_torch(tmp_p
     same session would make an in-process check say nothing.
     """
     from examples.impress.small_molecule_binding.preorg_train_wrapper import (
-        DERIVED_PROPERTY, PRIOR_VALUES, SERVED_PROPERTIES, preorg_predictor, write_prior)
+        DERIVED_PROPERTY, PRIOR_VALUES, RISK_BASIS_METRIC, SERVED_PROPERTIES,
+        preorg_predictor, write_prior)
 
     root = str(tmp_path / "registry")
     write_prior(root, "pocket_preorg")
@@ -1126,11 +1180,20 @@ def test_the_prior_serves_four_values_and_no_sigma_without_importing_torch(tmp_p
 
     predict = preorg_predictor(str(registry.version_dir("pocket_preorg", 0)), manifest)
     values, sigmas = predict({"structure": "/does/not/exist.pdb", "pocket_selection": ""})
-    assert values == PRIOR_VALUES
-    assert set(values) == {*SERVED_PROPERTIES, DERIVED_PROPERTY}
+    from asteer.risk import RISK_KEY_PREFIX  # noqa: PLC0415
+
+    scored = {k: v for k, v in values.items() if not k.startswith(RISK_KEY_PREFIX)}
+    assert scored == PRIOR_VALUES
+    assert set(scored) == {*SERVED_PROPERTIES, DERIVED_PROPERTY, RISK_BASIS_METRIC}
+    # **A prior's z is zero for every property it carries** (R2b commit 2), because a prior IS
+    # the corpus mean. That is what lets it take part in the merge beside a promoted version
+    # without the client having to know which kind of version answered.
+    assert all(values[f"{RISK_KEY_PREFIX}{p}"] == 0.0 for p in SERVED_PROPERTIES)
     assert sigmas == {}, "a prior reports no sigma; an empty mapping is how that reaches CON-5"
     # A flat prior reads no features, so an unreadable structure is not an error.
-    assert predict({"structure": "/also/missing.pdb"})[0] == PRIOR_VALUES
+    again = predict({"structure": "/also/missing.pdb"})[0]
+    assert {k: v for k, v in again.items()
+            if not k.startswith(RISK_KEY_PREFIX)} == PRIOR_VALUES
 
     script = (
         "import sys, json\n"
@@ -1194,10 +1257,339 @@ def test_the_prior_constants_are_inside_the_range_the_md_labels_measured():
     construction: the risk is z-scored against the corpus scale, and the mean's z is zero.
     """
     from examples.impress.small_molecule_binding.preorg_train_wrapper import (
-        DERIVED_PROPERTY, PRIOR_VALUES)
+        DERIVED_PROPERTY, PRIOR_VALUES, RISK_BASIS_METRIC)
 
+    # `rotamer_entropy` was here, at (0.110, 0.291), until 2026-12-15 (R2). The MD still
+    # measures it; the prior no longer states a value for a property nothing predicts.
     for name, (low, high) in {"preorg_rmsd": (0.694, 2.094),
-                              "rotamer_entropy": (0.110, 0.291),
                               "ligand_rmsf": (0.460, 1.961)}.items():
         assert low <= PRIOR_VALUES[name] <= high, (name, PRIOR_VALUES[name])
     assert PRIOR_VALUES[DERIVED_PROPERTY] == 0.0
+    assert PRIOR_VALUES[RISK_BASIS_METRIC] == 2.0, (
+        "the prior's risk is a judgement over the same two properties a fitted version's is"
+    )
+
+
+# -- R2: rotamer_entropy stops being a trained target (2026-12-15) ------------
+
+
+def test_rotamer_entropy_is_no_longer_fitted_or_served():
+    """**The user's decision, 2026-12-15.** Dropped as a target, not as a measurement."""
+    from examples.impress.small_molecule_binding import preorg
+    from examples.impress.small_molecule_binding import preorg_train_wrapper as w
+
+    assert "rotamer_entropy" not in preorg.DEFAULT_PROPERTIES
+    assert "rotamer_entropy" not in w.SERVED_PROPERTIES
+    assert "rotamer_entropy" not in w.PRIOR_VALUES, (
+        "a prior serving a key no fitted version serves would make the two disagree about "
+        "what Model B reports, depending only on which one answered"
+    )
+
+
+def test_the_corpus_still_carries_rotamer_entropy_so_the_decision_is_cheap_to_reverse():
+    """**G2: the label is not deleted, only the model.**
+
+    `md_label` goes on measuring it and `asteer.labels_workflow` goes on writing it, so
+    reinstating the target costs three tuples and a round rather than re-running MD. The
+    noise ceiling that justifies dropping it -- 0.354 -- is a fact about this corpus's label
+    noise and would move at a longer leg, which is the measurement that would reverse this.
+    """
+    from asteer.features import FEATURISER_FOR_PROPERTY
+    from asteer.labels_workflow import PROPERTY_FOR_METRIC
+
+    assert "rotamer_entropy" in PROPERTY_FOR_METRIC, "md_label's metric mapping is untouched"
+    assert "rotamer_entropy" in FEATURISER_FOR_PROPERTY, (
+        "without a featuriser, `labels_workflow.record` RAISES and the label stops being "
+        "written at all -- which would delete the measurement while trying to drop the model"
+    )
+
+
+def test_a_property_fitted_but_ungateable_is_refused_rather_than_quietly_promoted():
+    """**G3's mutation, as a test.**
+
+    Re-adding `rotamer_entropy` to the trainer without re-adding it to the gate's
+    `PROPERTIES_FOR_MODEL` would fit a property no version can be promoted for -- the two
+    halves of the decision drifting apart. This asserts they agree, in the direction that
+    matters: everything the trainer serves must be gateable.
+    """
+    from asteer.promotion import PROPERTIES_FOR_MODEL
+
+    from examples.impress.small_molecule_binding import preorg_train_wrapper as w
+
+    allowed = PROPERTIES_FOR_MODEL["pocket_preorg"]
+    assert set(w.SERVED_PROPERTIES) <= set(allowed), (
+        f"the trainer serves {sorted(set(w.SERVED_PROPERTIES) - set(allowed))}, which the "
+        "gate will not promote any version for"
+    )
+    assert set(allowed) == set(w.SERVED_PROPERTIES), (
+        "and a property the gate allows that nothing fits is a target with no model"
+    )
+
+
+def test_the_risk_says_what_it_was_computed_over(tmp_path):
+    """**G4, decision D: the definition travels with the number.**
+
+    `induced_fit_risk` changed meaning on 2026-12-15 -- its basis went from three properties
+    to two, and because `RISK_WEIGHTS` is empty the weights rebalanced from 1/3 to 1/2 with
+    no diff at all. A consumer comparing a risk across that boundary has no way to know they
+    are different quantities unless the version says so.
+    """
+    pytest.importorskip("torch.nn", reason="the real torch; conftest stubs the bare name")
+    from examples.impress.small_molecule_binding.preorg_train_wrapper import (
+        DERIVED_PROPERTY, RISK_BASIS_METRIC, SERVED_PROPERTIES, preorg_predictor,
+    )
+
+    job, version_dir = _fitted_version(tmp_path)
+    values, _ = preorg_predictor(version_dir)({"embedding": _seeded()})
+    assert values[RISK_BASIS_METRIC] == float(len(SERVED_PROPERTIES)) == 2.0
+    assert DERIVED_PROPERTY in values
+
+    # And by name, in the manifest, where a string is allowed.
+    with open(os.path.join(version_dir, "manifest.json"), encoding="utf-8") as fh:
+        notes = json.load(fh)["notes"]
+    assert "risk_basis=preorg_rmsd+ligand_rmsf" in notes, notes
+
+
+def test_the_prior_and_a_fitted_version_serve_the_same_keys(tmp_path):
+    """Which kind of version answered is the response's `version`, never a missing metric."""
+    pytest.importorskip("torch.nn", reason="the real torch; conftest stubs the bare name")
+    from examples.impress.small_molecule_binding.preorg_train_wrapper import (
+        preorg_predictor, write_prior,
+    )
+
+    job, version_dir = _fitted_version(tmp_path)
+    fitted, _ = preorg_predictor(version_dir)({"embedding": _seeded()})
+
+    # **The manifest is what tells the predictor this is a prior**, and the branch is taken
+    # before `load_state` so no CUDA context is created -- the same call the stream makes.
+    prior_root = str(tmp_path / "prior_registry")
+    write_prior(prior_root, "pocket_preorg")
+    registry = ModelRegistry(prior_root)
+    prior_predict = preorg_predictor(
+        str(registry.version_dir("pocket_preorg", 0)),
+        registry.read_manifest("pocket_preorg", 0))
+    prior, _ = prior_predict({"structure": "/does/not/exist.pdb", "pocket_selection": ""})
+    assert set(prior) == set(fitted), (
+        f"the prior serves {sorted(set(prior) ^ set(fitted))} differently from a fitted "
+        "version, so a client's metrics depend on which one happened to answer"
+    )
+
+
+# -- R2b commit 1: gate per property (2026-12-15) -----------------------------
+
+
+def test_a_round_publishes_one_version_per_property_under_its_own_id(tmp_path):
+    """**Decision E: one model id per property**, so each gets its own promoted pointer.
+
+    `asteer.registry` is keyed on `model_id` end to end -- `model_dir`, `versions`, `promoted`,
+    `publish`, `promote` -- so two ids give two independent promotion decisions with no new
+    mechanism and no change to that module. This asserts the trainer actually uses it.
+    """
+    pytest.importorskip("torch.nn", reason="the real torch; conftest stubs the bare name")
+    from examples.impress.small_molecule_binding.preorg import DEFAULT_PROPERTIES
+
+    job, _ = _fitted_version(tmp_path)
+    registry = ModelRegistry(job["registry_root"])
+
+    for prop in DEFAULT_PROPERTIES:
+        prop_id = f"pocket_preorg.{prop}"
+        assert registry.versions(prop_id) == [0], f"{prop_id} published no version"
+        manifest = registry.read_manifest(prop_id, 0)
+        assert manifest.trained_on == prop, (
+            "a per-property version must name ONE property, or the gate is back to judging a "
+            "bundle by its worst member"
+        )
+        assert registry.promoted(prop_id) is None, (
+            "R2b commit 1 makes promotion possible and does not flip the pointer (decision iii)"
+        )
+
+
+def test_the_working_property_is_promotable_while_the_failing_one_is_not(tmp_path):
+    """**THE HEADLINE: the exact pair `_worst_of` made impossible.**
+
+    `ligand_rmsf` reached `logo_r2` 0.686 against a 0.938 ceiling and was refused anyway,
+    because the merged manifest carried `preorg_rmsd`'s -0.434 (backlog 209). Judged on its own
+    evidence it promotes, and `preorg_rmsd` is still correctly held -- which is the whole point
+    of splitting the id, stated as the behaviour rather than as the structure.
+
+    The numbers are substituted rather than fitted: this test is about the GATE's verdict given
+    a property's own evidence, and R2's job 25366210 is what measured the evidence.
+    """
+    import dataclasses
+
+    from asteer.promotion import decide
+
+    pytest.importorskip("torch.nn", reason="the real torch; conftest stubs the bare name")
+    job, _ = _fitted_version(tmp_path)
+    registry = ModelRegistry(job["registry_root"])
+
+    #: property -> (logo_r2, calibration, nll), measured by job 25366210.
+    measured = {"preorg_rmsd": (-0.4339, 0.9080, 0.4501),
+                "ligand_rmsf": (0.6863, 1.5374, -0.6159)}
+    verdicts = {}
+    for prop, (r2, calibration, nll) in measured.items():
+        manifest = dataclasses.replace(
+            registry.read_manifest(f"pocket_preorg.{prop}", 0),
+            logo_r2=r2, calibration=calibration, nll=nll,
+            holdout_n=8, n_holdout_groups=4,
+        )
+        verdicts[prop] = decide(manifest)
+
+    assert verdicts["ligand_rmsf"].outcome.name == "PROMOTE", (
+        f"the one model that works is still invisible: {verdicts['ligand_rmsf'].rule}"
+    )
+    assert verdicts["preorg_rmsd"].outcome.name == "HOLD"
+    assert verdicts["preorg_rmsd"].rule == "logo_r2_not_positive"
+
+
+def test_the_legacy_id_still_judges_the_versions_published_under_it(tmp_path):
+    """**Decision (ii) has a code consequence, and this is it.**
+
+    v1-v5 stay readable in place, which means the id they were published under must stay
+    meaningful. Drop `pocket_preorg` from `PROPERTIES_FOR_MODEL` and every historical manifest
+    starts returning `model_unknown` instead of the `logo_r2_not_positive` that rows 207-209
+    cite -- silently changing what the evidence says when it is re-checked.
+    """
+    import dataclasses
+
+    from asteer.promotion import PROPERTIES_FOR_MODEL, decide
+
+    pytest.importorskip("torch.nn", reason="the real torch; conftest stubs the bare name")
+    assert "pocket_preorg" in PROPERTIES_FOR_MODEL, "the legacy id is load-bearing; see above"
+
+    job, _ = _fitted_version(tmp_path)
+    legacy = dataclasses.replace(
+        ModelRegistry(job["registry_root"]).read_manifest("pocket_preorg", 0),
+        trained_on="preorg_rmsd,ligand_rmsf", logo_r2=-233.31,
+        holdout_n=8, n_holdout_groups=4, calibration=1.0,
+    )
+    decision = decide(legacy)
+    assert decision.rule == "logo_r2_not_positive", (
+        f"a v1-v5 era manifest now reads {decision.rule!r}; the record no longer reproduces"
+    )
+
+
+def test_rotamer_entropys_label_survives_the_split_too(tmp_path):
+    """The trap R2b could have walked into one episode after R2 protected against it.
+
+    `FEATURISER_FOR_PROPERTY`'s values are MODEL IDS, and `rotamer_entropy` still points at
+    `pocket_preorg`. Had the split removed that id, the featuriser lookup would fail and
+    `labels_workflow.record` would RAISE -- destroying the measurement R2 went out of its way
+    to keep, by way of a change that looks like it is only about promotion.
+    """
+    from asteer.features import FEATURISER_FOR_MODEL, FEATURISER_FOR_PROPERTY
+
+    assert FEATURISER_FOR_PROPERTY["rotamer_entropy"] in FEATURISER_FOR_MODEL, (
+        "rotamer_entropy's featuriser no longer resolves, so its label stops being written"
+    )
+    for prop in ("preorg_rmsd", "ligand_rmsf"):
+        assert FEATURISER_FOR_MODEL[f"pocket_preorg.{prop}"] == "pocket-geom-1", (
+            "the split is about what may be PROMOTED, never about what a vector means"
+        )
+
+
+# -- R2b commit 2: serve per property (2026-12-15) ----------------------------
+
+
+def test_a_per_property_version_carries_its_own_weights(tmp_path):
+    """**The defect commit 1 shipped, and H1 did not catch because it read only `trained_on`.**
+
+    Commit 1 published per-property manifests saying `weights=ensemble.pt` over directories
+    holding nothing but a manifest -- exactly the integrity failure `Bundle`'s docstring warns
+    about: a version looking complete and serving nothing.
+    """
+    pytest.importorskip("torch.nn", reason="the real torch; conftest stubs the bare name")
+    from examples.impress.small_molecule_binding.preorg import DEFAULT_PROPERTIES
+
+    job, _ = _fitted_version(tmp_path)
+    for prop in DEFAULT_PROPERTIES:
+        version_dir = os.path.join(job["registry_root"], f"pocket_preorg.{prop}", "v0")
+        assert os.path.exists(os.path.join(version_dir, "ensemble.pt")), (
+            f"{prop}'s version claims weights it does not have"
+        )
+
+
+def test_a_per_property_version_serves_its_property_and_its_z(tmp_path):
+    """**The wire format the merge point needs** (R2b commit 2).
+
+    A client cannot standardise a prediction it did not fit -- the centre and spread are facts
+    about the version -- so the version serves `z:<property>` and `combine_risk` only combines.
+    A single-property version derives NO risk, because a sigmoid over one of two quantities is
+    a different number wearing the name, which is what `Bundle.risk` has always refused.
+    """
+    pytest.importorskip("torch.nn", reason="the real torch; conftest stubs the bare name")
+    from asteer.risk import DERIVED_PROPERTY, z_key
+    from examples.impress.small_molecule_binding.preorg_train_wrapper import preorg_predictor
+
+    job, _ = _fitted_version(tmp_path)
+    version_dir = os.path.join(job["registry_root"], "pocket_preorg.ligand_rmsf", "v0")
+    values, sigmas = preorg_predictor(version_dir)({"embedding": _seeded()})
+
+    assert set(values) == {"ligand_rmsf", z_key("ligand_rmsf")}
+    assert DERIVED_PROPERTY not in values, (
+        "a version holding one of two quantities must not name its sigmoid the risk"
+    )
+    assert z_key("ligand_rmsf") in sigmas, "the merge propagates the risk's sigma from these"
+
+
+def test_the_merge_reproduces_what_one_bundle_would_have_computed(tmp_path):
+    """**The split must not change the number**, only where it is computed.
+
+    This is the whole claim of commit 2: `induced_fit_risk` moves from inside one version to
+    the point where the promoted versions meet, and it is the same judgement. A merged pair of
+    per-property versions is compared against the merged bundle fitted on the same corpus.
+    """
+    pytest.importorskip("torch.nn", reason="the real torch; conftest stubs the bare name")
+    from asteer.risk import RISK_KEY_PREFIX, combine_risk
+    from examples.impress.small_molecule_binding.preorg import DEFAULT_PROPERTIES
+    from examples.impress.small_molecule_binding.preorg_train_wrapper import (
+        DERIVED_PROPERTY, preorg_predictor)
+
+    job, merged_dir = _fitted_version(tmp_path)
+    row = {"embedding": _seeded()}
+    merged, _merged_sigmas = preorg_predictor(merged_dir)(row)
+
+    z, z_sigma = {}, {}
+    for prop in DEFAULT_PROPERTIES:
+        values, sigmas = preorg_predictor(
+            os.path.join(job["registry_root"], f"pocket_preorg.{prop}", "v0"))(row)
+        for key in values:
+            if key.startswith(RISK_KEY_PREFIX):
+                z[key[len(RISK_KEY_PREFIX):]] = values[key]
+                z_sigma[key[len(RISK_KEY_PREFIX):]] = sigmas[key]
+
+    value, _sigma = combine_risk(z, z_sigma)
+    assert value == pytest.approx(merged[DERIVED_PROPERTY], abs=1e-9), (
+        "the risk changed when it moved, so it is a different judgement and not a relocation"
+    )
+
+
+def test_a_prior_is_at_the_corpus_mean_so_its_z_is_zero(tmp_path):
+    """**And its risk is therefore ONE HALF, where the constant said zero.**
+
+    A prior claiming `induced_fit_risk` 0.0 was a confident claim from a model fitted on
+    nothing. Computed, a prediction at the corpus mean standardises to z = 0 and the sigmoid
+    of that is 0.5 -- which is what `test_a_degenerate_corpus_gives_a_risk_near_a_half...`
+    already said the honest answer looks like. **A served number changed**; it is asserted
+    here so it cannot drift back silently.
+    """
+    from asteer.registry import ModelRegistry
+    from asteer.risk import combine_risk, z_key
+    from examples.impress.small_molecule_binding.preorg_train_wrapper import (
+        preorg_predictor, write_prior)
+
+    root = str(tmp_path / "registry")
+    write_prior(root, "pocket_preorg.preorg_rmsd")
+    registry = ModelRegistry(root)
+    predict = preorg_predictor(str(registry.version_dir("pocket_preorg.preorg_rmsd", 0)),
+                               registry.read_manifest("pocket_preorg.preorg_rmsd", 0))
+    values, sigmas = predict({"structure": "/does/not/exist.pdb", "pocket_selection": ""})
+
+    assert values[z_key("preorg_rmsd")] == 0.0, "a prior IS the corpus mean, by construction"
+    assert "ligand_rmsf" not in values, (
+        "a per-property prior must not serve a number behind another property's pointer"
+    )
+    assert sigmas == {}, "a prior reports no sigma; that has not changed"
+    both_priors, _ = combine_risk({"preorg_rmsd": 0.0, "ligand_rmsf": 0.0},
+                                  {"preorg_rmsd": 0.0, "ligand_rmsf": 0.0})
+    assert both_priors == pytest.approx(0.5)

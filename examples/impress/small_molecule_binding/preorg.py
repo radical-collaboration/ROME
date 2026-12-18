@@ -43,16 +43,23 @@ __all__ = [
 #: The label B is trained against when a round names nothing else.
 DEFAULT_PROPERTY = "preorg_rmsd"
 
-#: **All four metrics `preorg_score/spec.yaml` puts in `metrics_reported`**, which is the
-#: contract a missing one breaks by the toolkit's own rule. The first three are regressed; the
-#: fourth is derived in the stream from the three and is never a label (decision L2), so it is
-#: not in `DEFAULT_PROPERTIES` and cannot be.
+#: **Every metric `preorg_score/spec.yaml` puts in `metrics_reported`**, which is the contract
+#: a missing one breaks by the toolkit's own rule. The regressed ones are here; the derived
+#: `induced_fit_risk` is computed in the stream from them and is never a label (decision L2),
+#: so it is not in `DEFAULT_PROPERTIES` and cannot be.
 #:
-#: Three regressions sharing a corpus, **not one multi-output head** -- `properties` is a tuple
-#: of rounds-within-a-round rather than a widening of the output layer, because the three
+#: Separate regressions sharing a corpus, **not one multi-output head** -- `properties` is a
+#: tuple of rounds-within-a-round rather than a widening of the output layer, because the
 #: quantities have different units, different scales and different noise, and a shared head
 #: would make the loss weight them against each other with no one having chosen the weights.
-DEFAULT_PROPERTIES: tuple = (DEFAULT_PROPERTY, "rotamer_entropy", "ligand_rmsf")
+#:
+#: **`rotamer_entropy` was dropped on 2026-12-15** (R2, the user's decision), and it is
+#: dropped as a *trained target* only: `md_label` still measures it and the corpus still
+#: carries it. The reason is a noise ceiling -- its between-molecule spread is 1.27x its own
+#: measurement noise, capping any model of it at **0.354** -- and not a bad fit. After R3 it
+#: reached `logo_r2` -0.039, which is ordinary rather than the -276 that made the case look
+#: obvious; see the episode for what would reverse this.
+DEFAULT_PROPERTIES: tuple = (DEFAULT_PROPERTY, "ligand_rmsf")
 
 #: The one metric B reports that is derived rather than measured (decision L2). Named here
 #: because `preorg_predictor` derives it and `PROPERTIES_FOR_MODEL` must never contain it: a

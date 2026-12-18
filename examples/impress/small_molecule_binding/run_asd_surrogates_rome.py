@@ -494,9 +494,32 @@ def _one_trainer(settings: Settings, model_id: str) -> Any:
 
 
 def _stream_build(model_id: str) -> Callable[..., streams.Predict]:
-    return {streams.MODEL_B: preorg_build,
-            streams.MODEL_C: affdelta_build,
-            streams.MODEL_A: anchor_build}[model_id]
+    """The builder for one SERVED id, which since R2b is not always a trained model's id.
+
+    **Model B is served under one id per property** (`pocket_preorg.ligand_rmsf` and
+    `pocket_preorg.preorg_rmsd`), each with its own registry pointer, while the model still
+    trains once. A dict keyed on the three trained ids raised `KeyError` for all of them, so
+    a per-property id could not be served at all -- and a campaign asking for one met the
+    cold-start deadlock instead of a stream ([210] in asteer's backlog).
+
+    The expansion is `asteer.promotion`'s, not a prefix split performed here: a second place
+    that knows how an id decomposes is a second place that can disagree with the gate.
+    """
+    from asteer.promotion import promotable_ids  # noqa: PLC0415
+
+    builders = {streams.MODEL_B: preorg_build,
+                streams.MODEL_C: affdelta_build,
+                streams.MODEL_A: anchor_build}
+    if model_id in builders:
+        return builders[model_id]
+    for trained, served in ((m, promotable_ids(m)) for m in builders):
+        if model_id in served:
+            return builders[trained]
+    raise KeyError(
+        f"no stream builder for {model_id!r}: this project serves {sorted(builders)} and "
+        f"the ids they expand to "
+        f"{sorted(i for m in builders for i in promotable_ids(m))}"
+    )
 
 
 def build_surrogates(flow: Any, settings: Settings) -> List[Surrogate]:
