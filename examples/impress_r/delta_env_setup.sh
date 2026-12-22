@@ -108,12 +108,17 @@ fi
 echo "  ROME installed from ${ROME_DIR}"
 
 # ── 2a. asteer (the ASD seam) ─────────────────────────────────────────────────
-# The ASD surrogate example (examples/impress/small_molecule_binding/) takes its
-# corpus from asteer.labels rather than from DataManager's watermark: a sampler
-# selects a non-contiguous subset and no watermark value describes one. asteer
-# declares no dependencies, so this costs nothing to install and nothing to
-# import. A WARNING rather than an error, because every other pipeline here runs
-# without it.
+# ~~The ASD surrogate example (examples/impress/small_molecule_binding/)~~ -- **THAT EXAMPLE
+# LEFT THIS REPOSITORY ON 2026-12-21.** It is `asteer.app.surrogates` now, in
+# `autoagent_steered_diffusion`, the application that commissioned it; see
+# `docs/examples/asd-surrogates.md`. Nothing in THIS directory needs `asteer`, so the install
+# below is a convenience for a checkout that also runs that application, kept because a
+# shared `$WORK_DIR` is the normal arrangement on Delta and removing it would cost that user
+# a step without buying this example anything.
+#
+# `asteer` declares no dependencies, so it costs nothing to install and nothing to import. A
+# WARNING rather than an error, which is now the only sensible disposition: no pipeline here
+# depends on it at all.
 echo ""
 echo "── Step 2a: asteer (ASD contracts and label queue) ──"
 ASTEER_DIR="${ASTEER_DIR:-${WORK_DIR}/autoagent_steered_diffusion}"
@@ -122,9 +127,9 @@ if [ -d "${ASTEER_DIR}" ]; then
     echo "  asteer installed from ${ASTEER_DIR}"
 else
     echo "  [WARN] ASTEER_DIR not found: ${ASTEER_DIR}"
-    echo "         examples/impress/small_molecule_binding/ will not import, and"
-    echo "         its tests skip rather than fail. Clone it there or export"
-    echo "         ASTEER_DIR."
+    echo "         Nothing in examples/impress_r/ needs it; the application that"
+    echo "         does is autoagent_steered_diffusion. Clone it there or export"
+    echo "         ASTEER_DIR if you run that too."
 fi
 
 # ── 2b. itgt (interface_targeting only) ───────────────────────────────────────
